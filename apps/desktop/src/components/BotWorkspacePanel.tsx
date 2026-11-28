@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
-import { BookOpen, Brain, Send, Shield, Sparkles } from 'lucide-react';
+import { BookOpen, Brain, RotateCcw, Send, Shield, Sparkles } from 'lucide-react';
 import type {
   BotWorkspace,
   ChatMessage,
   FamilyMember,
   MemoryEntry,
   SpaceId,
+  UndoableActionRef,
 } from '@family-os/shared';
 
 interface BotWorkspacePanelProps {
@@ -14,9 +15,11 @@ interface BotWorkspacePanelProps {
   workspace: BotWorkspace | null;
   messages: ChatMessage[];
   memories: MemoryEntry[];
+  undoableActions: UndoableActionRef[];
   aclNotice: string | null;
   onSendMessage: (content: string) => Promise<void>;
   onAddMemory: (title: string, content: string) => Promise<void>;
+  onUndoAction: (auditId: string) => Promise<void>;
 }
 
 type InspectorTab = 'soul' | 'memory_md' | 'sqlite_memory';
@@ -27,9 +30,11 @@ export const BotWorkspacePanel: React.FC<BotWorkspacePanelProps> = ({
   workspace,
   messages,
   memories,
+  undoableActions,
   aclNotice,
   onSendMessage,
   onAddMemory,
+  onUndoAction,
 }) => {
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
@@ -142,6 +147,26 @@ export const BotWorkspacePanel: React.FC<BotWorkspacePanelProps> = ({
             })
           )}
         </div>
+
+        {/* 1-Tap Undo Bar for Tier 1 Reversible Bot Actions */}
+        {undoableActions.filter((u) => !u.undone && u.spaceId === activeSpaceId).length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 border-t border-slate-800/80 bg-slate-900/60 px-4 py-2">
+            <span className="text-[11px] font-medium text-slate-400">Tier 1 Reversible:</span>
+            {undoableActions
+              .filter((u) => !u.undone && u.spaceId === activeSpaceId)
+              .map((u) => (
+                <button
+                  key={u.auditId}
+                  type="button"
+                  onClick={() => void onUndoAction(u.auditId)}
+                  className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>{u.label}</span>
+                </button>
+              ))}
+          </div>
+        )}
 
         {/* Composer */}
         <form

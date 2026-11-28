@@ -25,7 +25,7 @@ pub struct HubStatus {
 }
 
 pub struct HubProcessState {
-    host: String,
+    host: Mutex<String>,
     port: u16,
     child: Mutex<Option<Child>>,
     last_message: Mutex<String>,
@@ -40,23 +40,42 @@ impl Default for HubProcessState {
 impl HubProcessState {
     pub fn new(host: String, port: u16) -> Self {
         Self {
-            host,
+            host: Mutex::new(host),
             port,
             child: Mutex::new(None),
             last_message: Mutex::new("Initialized".to_string()),
         }
     }
 
+    pub fn current_host(&self) -> String {
+        self.host
+            .lock()
+            .map(|h| h.clone())
+            .unwrap_or_else(|_| DEFAULT_HUB_HOST.to_string())
+    }
+
     pub fn hub_url(&self) -> String {
-        format!("http://{}:{}", self.host, self.port)
+        let host = self.current_host();
+        let display_host = if host == "0.0.0.0" {
+            "127.0.0.1".to_string()
+        } else {
+            host
+        };
+        format!("http://{}:{}", display_host, self.port)
     }
 
     pub fn ws_url(&self) -> String {
-        format!("ws://{}:{}/ws", self.host, self.port)
+        let host = self.current_host();
+        let display_host = if host == "0.0.0.0" {
+            "127.0.0.1".to_string()
+        } else {
+            host
+        };
+        format!("ws://{}:{}/ws", display_host, self.port)
     }
 
     pub fn is_port_reachable(&self) -> bool {
-        let addr_str = format!("{}:{}", self.host, self.port);
+        let addr_str = format!("127.0.0.1:{}", self.port);
         if let Ok(addr) = addr_str.parse::<SocketAddr>() {
             TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
         } else {
@@ -65,6 +84,7 @@ impl HubProcessState {
     }
 
     pub fn status(&self) -> HubStatus {
+        let host = self.current_host();
         let managed = self
             .child
             .lock()
@@ -77,20 +97,39 @@ impl HubProcessState {
             .map(|m| m.clone())
             .unwrap_or_default();
 
+        let mode = if host == "127.0.0.1" {
+            "local-only".to_string()
+        } else {
+            "lan".to_string()
+        };
+
         HubStatus {
             running,
             managed_by_tauri: managed,
-            host: self.host.clone(),
+            host,
             port: self.port,
             hub_url: self.hub_url(),
             ws_url: self.ws_url(),
-            mode: if self.host == "127.0.0.1" {
-                "local-only".to_string()
-            } else {
-                "lan".to_string()
-            },
+            mode,
             message,
         }
+    }
+
+    pub fn set_lan_mode(&self, enabled: bool) -> HubStatus {
+        let next_host = if enabled { "0.0.0.0" } else { "127.0.0.1" };
+        if let Ok(mut guard) = self.host.lock() {
+            *guard = next_host.to_string();
+        }
+        let was_managed = self
+            .child
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false);
+        if was_managed {
+            self.stop_managed();
+            return self.ensure_started();
+        }
+        self.status()
     }
 
     pub fn ensure_started(&self) -> HubStatus {
@@ -101,16 +140,20 @@ impl HubProcessState {
             return self.status();
         }
 
+        let host = self.current_host();
         if let Some(daemon_path) = resolve_core_daemon_path() {
             let mut cmd = Command::new("node");
             cmd.arg(&daemon_path)
-                .env("FAMILY_OS_HOST", &self.host)
+                .env("FAMILY_OS_HOST", &host)
                 .env("FAMILY_OS_PORT", self.port.to_string())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
 
             if let Some(templates_dir) = resolve_templates_dir() {
                 cmd.env("FAMILY_OS_TEMPLATES_DIR", templates_dir);
+            }
+            if let Some(static_dir) = resolve_static_dir() {
+                cmd.env("FAMILY_OS_STATIC_DIR", static_dir);
             }
 
             match cmd.spawn() {
@@ -178,6 +221,18 @@ fn resolve_templates_dir() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
+fn resolve_static_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("apps/desktop/dist"));
+        candidates.push(cwd.join("../dist"));
+        candidates.push(cwd.join("../../apps/desktop/dist"));
+    }
+    candidates
+        .into_iter()
+        .find(|p| p.join("index.html").exists())
+}
+
 #[tauri::command]
 fn get_hub_status(state: State<'_, HubProcessState>) -> HubStatus {
     state.status()
@@ -192,6 +247,11 @@ fn ensure_hub_running(state: State<'_, HubProcessState>) -> HubStatus {
 fn stop_managed_hub(state: State<'_, HubProcessState>) -> HubStatus {
     state.stop_managed();
     state.status()
+}
+
+#[tauri::command]
+fn set_hub_lan_mode(state: State<'_, HubProcessState>, enabled: bool) -> HubStatus {
+    state.set_lan_mode(enabled)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -258,7 +318,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_hub_status,
             ensure_hub_running,
-            stop_managed_hub
+            stop_managed_hub,
+            set_hub_lan_mode
         ])
         .run(tauri::generate_context!())
         .expect("error while running Family OS Tauri desktop app");
@@ -285,6 +346,20 @@ mod tests {
         let state = HubProcessState::new("0.0.0.0".to_string(), 4900);
         let status = state.status();
         assert_eq!(status.mode, "lan");
-        assert_eq!(status.hub_url, "http://0.0.0.0:4900");
+        assert_eq!(status.host, "0.0.0.0");
+        assert_eq!(status.hub_url, "http://127.0.0.1:4900");
+        assert_eq!(status.ws_url, "ws://127.0.0.1:4900/ws");
+    }
+
+    #[test]
+    fn toggles_lan_mode_state_cleanly() {
+        let state = HubProcessState::new("127.0.0.1".to_string(), 4910);
+        assert_eq!(state.status().mode, "local-only");
+        let lan = state.set_lan_mode(true);
+        assert_eq!(lan.mode, "lan");
+        assert_eq!(lan.host, "0.0.0.0");
+        let local = state.set_lan_mode(false);
+        assert_eq!(local.mode, "local-only");
+        assert_eq!(local.host, "127.0.0.1");
     }
 }

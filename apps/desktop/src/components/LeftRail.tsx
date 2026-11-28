@@ -6,14 +6,16 @@ import {
   Layers,
   Lock,
   Plug,
+  Settings,
   Zap,
 } from 'lucide-react';
-import type { Space, SpaceId } from '@family-os/shared';
+import type { Role, Space, SpaceId } from '@family-os/shared';
 import type { BotRosterEntry } from '../api/hubClient';
 
-export type NavSection = 'bot' | 'items' | 'connectors' | 'automations';
+export type NavSection = 'bot' | 'items' | 'settings' | 'connectors' | 'automations';
 
 interface LeftRailProps {
+  memberRole: Role;
   permittedSpaces: Space[];
   activeSpaceId: SpaceId;
   bots: BotRosterEntry[];
@@ -26,6 +28,7 @@ interface LeftRailProps {
 }
 
 export const LeftRail: React.FC<LeftRailProps> = ({
+  memberRole,
   permittedSpaces,
   activeSpaceId,
   bots,
@@ -104,6 +107,24 @@ export const LeftRail: React.FC<LeftRailProps> = ({
                 </span>
               )}
             </button>
+
+            {memberRole === 'parent' && (
+              <button
+                type="button"
+                onClick={() => onSelectSection('settings')}
+                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                  activeSection === 'settings'
+                    ? 'bg-slate-800 text-white ring-1 ring-slate-700'
+                    : 'text-slate-300 hover:bg-slate-800/60'
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <Settings className="h-3.5 w-3.5 text-amber-400" />
+                  <span>Pairing & Settings</span>
+                </span>
+                <span className="text-[10px] text-amber-400/90">Parents</span>
+              </button>
+            )}
 
             <button
               type="button"

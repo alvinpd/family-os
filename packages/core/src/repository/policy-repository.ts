@@ -7,10 +7,12 @@ import {
   canMemberApproveAsk,
   computeEffectiveSpaces,
   isNeedsYouAskResolved,
+  resolveMemberPermittedSpaces,
   type AccessContext,
   type ActionRiskTier,
   type AuditLogEntry,
   type BotManifest,
+  type BotUsageSummary,
   type ChatMessage,
   type FamilyMember,
   type HouseholdItem,
@@ -18,11 +20,14 @@ import {
   type ItemComment,
   type ItemStatus,
   type JobRecord,
+  type LlmProviderName,
   type MemoryEntry,
   type NeedsYouAsk,
   type PolicyDecision,
   type Space,
   type SpaceId,
+  type UsageLogEntry,
+  type UsageSummaryResponse,
 } from '@family-os/shared';
 import type { SqliteAdapter } from '../db/sqlite.js';
 
@@ -323,6 +328,13 @@ export class PolicyRepository {
   }
 
   createItem(ctx: AccessContext, input: CreateItemInput): HouseholdItem {
+    return this.createItemWithAudit(ctx, input).item;
+  }
+
+  createItemWithAudit(
+    ctx: AccessContext,
+    input: CreateItemInput
+  ): { item: HouseholdItem; auditEntry: AuditLogEntry } {
     const effective = this.requireEffectiveSpaces(ctx, 'items:create');
     const targetSpace = effective[0]!;
     const now = new Date().toISOString();
@@ -348,7 +360,16 @@ export class PolicyRepository {
       ]
     );
 
-    this.recordAudit({
+    const metadata: Record<string, unknown> = { itemId: id };
+    if (!input.needsYou) {
+      metadata.undo = {
+        kind: 'delete_item',
+        itemId: id,
+        spaceId: targetSpace,
+      };
+    }
+
+    const auditEntry = this.recordAudit({
       actorMemberId: ctx.member.id,
       botId: ctx.bot.id,
       spaceId: targetSpace,
@@ -356,10 +377,20 @@ export class PolicyRepository {
       outcome: input.needsYou ? 'pending_approval' : 'allowed',
       riskTier: input.needsYou?.riskTier ?? 1,
       reason: `Created item "${input.title}" (${status}).`,
-      metadata: { itemId: id },
+      metadata,
     });
 
-    return this.getItem(ctx, id)!;
+    return { item: this.getItem(ctx, id)!, auditEntry };
+  }
+
+  deleteItem(ctx: AccessContext, itemId: string): boolean {
+    const effective = this.requireEffectiveSpaces(ctx, 'items:delete');
+    const { placeholders, params } = this.buildInClause(effective);
+    const result = this.db.run(
+      `DELETE FROM items WHERE id = ? AND space_id IN (${placeholders})`,
+      [itemId, ...params]
+    );
+    return Number(result.changes) > 0;
   }
 
   updateItemStatus(ctx: AccessContext, itemId: string, status: ItemStatus): HouseholdItem | null {
@@ -604,6 +635,13 @@ export class PolicyRepository {
   }
 
   addMemoryEntry(ctx: AccessContext, input: CreateMemoryInput): MemoryEntry {
+    return this.addMemoryEntryWithAudit(ctx, input).entry;
+  }
+
+  addMemoryEntryWithAudit(
+    ctx: AccessContext,
+    input: CreateMemoryInput
+  ): { entry: MemoryEntry; auditEntry: AuditLogEntry } {
     const effective = this.requireEffectiveSpaces(ctx, 'memory:create');
     const targetSpace = effective[0]!;
     const id = `mem_${crypto.randomUUID().slice(0, 8)}`;
@@ -625,7 +663,7 @@ export class PolicyRepository {
       ]
     );
 
-    this.recordAudit({
+    const auditEntry = this.recordAudit({
       actorMemberId: ctx.member.id,
       botId: ctx.bot.id,
       spaceId: targetSpace,
@@ -633,11 +671,28 @@ export class PolicyRepository {
       outcome: 'allowed',
       riskTier: 1,
       reason: `Stored memory "${input.title}" in "${targetSpace}".`,
-      metadata: { memoryId: id },
+      metadata: {
+        memoryId: id,
+        undo: {
+          kind: 'delete_memory',
+          memoryId: id,
+          spaceId: targetSpace,
+        },
+      },
     });
 
     const row = this.db.get<MemoryRow>('SELECT * FROM memory_entries WHERE id = ?', [id])!;
-    return this.mapMemoryRow(row);
+    return { entry: this.mapMemoryRow(row), auditEntry };
+  }
+
+  deleteMemoryEntry(ctx: AccessContext, memoryId: string): boolean {
+    const effective = this.requireEffectiveSpaces(ctx, 'memory:delete');
+    const { placeholders, params } = this.buildInClause(effective);
+    const result = this.db.run(
+      `DELETE FROM memory_entries WHERE id = ? AND space_id IN (${placeholders})`,
+      [memoryId, ...params]
+    );
+    return Number(result.changes) > 0;
   }
 
   // ---------------------------------------------------------------------------
@@ -771,6 +826,280 @@ export class PolicyRepository {
       reason: row.reason,
       metadata: JSON.parse(row.metadata_json) as Record<string, unknown>,
     }));
+  }
+
+  /**
+   * 1-tap rollback for Tier 1 reversible actions recorded in `audit_log`.
+   */
+  undoAuditAction(
+    requester: FamilyMember,
+    auditId: string
+  ): {
+    auditId: string;
+    undoneAction: string;
+    spaceId: SpaceId | null;
+    resourceType: 'memory' | 'item';
+    deletedResourceId: string;
+    undoneAt: string;
+  } {
+    const row = this.db.get<AuditRow>('SELECT * FROM audit_log WHERE id = ?', [auditId]);
+    if (!row) {
+      throw new Error(`Audit entry "${auditId}" not found.`);
+    }
+
+    const alreadyUndone = this.db.get<{ audit_id: string }>(
+      'SELECT audit_id FROM audit_undos WHERE audit_id = ?',
+      [auditId]
+    );
+    if (alreadyUndone) {
+      throw new Error(`Audit entry "${auditId}" has already been undone.`);
+    }
+
+    const permittedSpaces = new Set(resolveMemberPermittedSpaces(requester));
+    const isParent = requester.role === 'parent';
+    const isActor = requester.id === row.actor_member_id && requester.role !== 'kiosk';
+    const hasSpaceAccess = !row.space_id || permittedSpaces.has(row.space_id);
+
+    if ((!isParent && !isActor) || !hasSpaceAccess) {
+      this.recordAudit({
+        actorMemberId: requester.id,
+        botId: row.bot_id,
+        spaceId: row.space_id,
+        action: 'audit:undo',
+        outcome: 'denied',
+        riskTier: 1,
+        reason: `Member "${requester.id}" is not authorized to undo audit entry "${auditId}".`,
+        metadata: { targetAuditId: auditId },
+      });
+      throw new AccessDeniedError(
+        `Member "${requester.id}" is not authorized to undo audit entry "${auditId}".`,
+        {
+          actorMemberId: requester.id,
+          botId: row.bot_id ?? undefined,
+          spaceId: row.space_id ?? undefined,
+        }
+      );
+    }
+
+    const metadata = JSON.parse(row.metadata_json) as {
+      undo?: {
+        kind?: 'delete_memory' | 'delete_item';
+        memoryId?: string;
+        itemId?: string;
+        spaceId?: SpaceId;
+      };
+    };
+
+    const undo = metadata.undo;
+    if (!undo || !undo.kind) {
+      throw new Error(`Audit entry "${auditId}" does not contain a reversible Tier 1 undo payload.`);
+    }
+
+    const targetSpace = undo.spaceId ?? row.space_id;
+    let resourceType: 'memory' | 'item';
+    let deletedResourceId: string;
+
+    if (undo.kind === 'delete_memory' && undo.memoryId) {
+      resourceType = 'memory';
+      deletedResourceId = undo.memoryId;
+      if (targetSpace) {
+        this.db.run('DELETE FROM memory_entries WHERE id = ? AND space_id = ?', [
+          undo.memoryId,
+          targetSpace,
+        ]);
+      } else {
+        this.db.run('DELETE FROM memory_entries WHERE id = ?', [undo.memoryId]);
+      }
+    } else if (undo.kind === 'delete_item' && undo.itemId) {
+      resourceType = 'item';
+      deletedResourceId = undo.itemId;
+      if (targetSpace) {
+        this.db.run('DELETE FROM items WHERE id = ? AND space_id = ?', [
+          undo.itemId,
+          targetSpace,
+        ]);
+      } else {
+        this.db.run('DELETE FROM items WHERE id = ?', [undo.itemId]);
+      }
+    } else {
+      throw new Error(`Unsupported undo payload kind "${String(undo.kind)}".`);
+    }
+
+    const undoneAt = new Date().toISOString();
+    this.db.run(
+      'INSERT INTO audit_undos (audit_id, undone_by_member_id, undone_at) VALUES (?, ?, ?)',
+      [auditId, requester.id, undoneAt]
+    );
+
+    this.recordAudit({
+      actorMemberId: requester.id,
+      botId: row.bot_id,
+      spaceId: targetSpace ?? null,
+      action: 'audit:undo',
+      outcome: 'allowed',
+      riskTier: 1,
+      reason: `Rolled back Tier 1 action "${row.action}" (${resourceType} ${deletedResourceId}).`,
+      metadata: {
+        revertedAuditId: auditId,
+        resourceType,
+        deletedResourceId,
+      },
+    });
+
+    return {
+      auditId,
+      undoneAction: row.action,
+      spaceId: targetSpace ?? null,
+      resourceType,
+      deletedResourceId,
+      undoneAt,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // LLM Token Usage Logging & Per-Bot Summary
+  // ---------------------------------------------------------------------------
+
+  recordUsage(input: {
+    botId: string;
+    memberId: string;
+    spaceId: SpaceId;
+    provider: LlmProviderName;
+    model: string;
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens?: number;
+    latencyMs: number;
+  }): UsageLogEntry {
+    const id = `usg_${crypto.randomUUID().slice(0, 10)}`;
+    const timestamp = new Date().toISOString();
+    const promptTokens = Math.max(0, Math.round(input.promptTokens));
+    const completionTokens = Math.max(0, Math.round(input.completionTokens));
+    const totalTokens = Math.max(
+      0,
+      Math.round(input.totalTokens ?? promptTokens + completionTokens)
+    );
+    const latencyMs = Math.max(0, Math.round(input.latencyMs));
+
+    this.db.run(
+      `INSERT INTO usage_log (id, timestamp, bot_id, member_id, space_id, provider, model, prompt_tokens, completion_tokens, total_tokens, latency_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        timestamp,
+        input.botId,
+        input.memberId,
+        input.spaceId,
+        input.provider,
+        input.model,
+        promptTokens,
+        completionTokens,
+        totalTokens,
+        latencyMs,
+      ]
+    );
+
+    return {
+      id,
+      timestamp,
+      botId: input.botId,
+      memberId: input.memberId,
+      spaceId: input.spaceId,
+      provider: input.provider,
+      model: input.model,
+      promptTokens,
+      completionTokens,
+      totalTokens,
+      latencyMs,
+    };
+  }
+
+  getUsageSummary(requester: FamilyMember): UsageSummaryResponse {
+    if (requester.role !== 'parent') {
+      throw new AccessDeniedError('Token usage summary is restricted to parents.', {
+        actorMemberId: requester.id,
+      });
+    }
+
+    const rows = this.db.all<{
+      bot_id: string;
+      provider: string;
+      request_count: number;
+      prompt_tokens: number;
+      completion_tokens: number;
+      total_tokens: number;
+    }>(
+      `SELECT bot_id, provider,
+              COUNT(*) AS request_count,
+              COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+              COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+              COALESCE(SUM(total_tokens), 0) AS total_tokens
+       FROM usage_log
+       GROUP BY bot_id, provider
+       ORDER BY bot_id ASC`
+    );
+
+    const byBot = new Map<string, BotUsageSummary>();
+    let totalRequests = 0;
+    let totalTokens = 0;
+
+    for (const r of rows) {
+      const reqCount = Number(r.request_count);
+      const pTok = Number(r.prompt_tokens);
+      const cTok = Number(r.completion_tokens);
+      const tTok = Number(r.total_tokens);
+
+      totalRequests += reqCount;
+      totalTokens += tTok;
+
+      const existing = byBot.get(r.bot_id) ?? {
+        botId: r.bot_id,
+        requestCount: 0,
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        providers: {},
+      };
+      existing.requestCount += reqCount;
+      existing.promptTokens += pTok;
+      existing.completionTokens += cTok;
+      existing.totalTokens += tTok;
+      existing.providers[r.provider] = (existing.providers[r.provider] ?? 0) + reqCount;
+      byBot.set(r.bot_id, existing);
+    }
+
+    return {
+      totalRequests,
+      totalTokens,
+      bots: Array.from(byBot.values()),
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Persisted Hub Settings
+  // ---------------------------------------------------------------------------
+
+  getHubSetting<T>(key: string, fallback: T): T {
+    const row = this.db.get<{ value_json: string }>(
+      'SELECT value_json FROM hub_settings WHERE key = ?',
+      [key]
+    );
+    if (!row) return fallback;
+    try {
+      return JSON.parse(row.value_json) as T;
+    } catch {
+      return fallback;
+    }
+  }
+
+  setHubSetting(key: string, value: unknown): void {
+    const now = new Date().toISOString();
+    this.db.run(
+      `INSERT INTO hub_settings (key, value_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      [key, JSON.stringify(value), now]
+    );
   }
 
   private mapItemRow(row: ItemRow): HouseholdItem {

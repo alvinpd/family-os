@@ -1,0 +1,19 @@
+{
+  "name": "Family OS — Household AI Hub",
+  "short_name": "Family OS",
+  "description": "Local-first, space-isolated multi-bot household hub",
+  "start_url": "/mobile",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#020617",
+  "theme_color": "#020617",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

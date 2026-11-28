@@ -131,6 +131,66 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_jobs_status_run_at ON jobs(status, run_at);
     `,
   },
+  {
+    version: 2,
+    name: 'phase2_llm_usage_pairing_undo',
+    sql: `
+      CREATE TABLE IF NOT EXISTS usage_log (
+        id TEXT PRIMARY KEY,
+        timestamp TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        member_id TEXT NOT NULL,
+        space_id TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        prompt_tokens INTEGER NOT NULL DEFAULT 0,
+        completion_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0,
+        latency_ms INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_usage_bot_ts ON usage_log(bot_id, timestamp DESC);
+
+      CREATE TABLE IF NOT EXISTS pairing_invites (
+        id TEXT PRIMARY KEY,
+        code_hash TEXT NOT NULL UNIQUE,
+        code_hint TEXT NOT NULL,
+        member_id TEXT NOT NULL,
+        device_label TEXT NOT NULL,
+        created_by_member_id TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        consumed_at TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (member_id) REFERENCES members(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_pairing_invites_expires ON pairing_invites(expires_at);
+
+      CREATE TABLE IF NOT EXISTS paired_devices (
+        id TEXT PRIMARY KEY,
+        member_id TEXT NOT NULL,
+        device_label TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_by_member_id TEXT NOT NULL,
+        last_seen_at TEXT,
+        revoked_at TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (member_id) REFERENCES members(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_paired_devices_member ON paired_devices(member_id);
+
+      CREATE TABLE IF NOT EXISTS audit_undos (
+        audit_id TEXT PRIMARY KEY,
+        undone_by_member_id TEXT NOT NULL,
+        undone_at TEXT NOT NULL,
+        FOREIGN KEY (audit_id) REFERENCES audit_log(id)
+      );
+
+      CREATE TABLE IF NOT EXISTS hub_settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
 ];
 
 /**

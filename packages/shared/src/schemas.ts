@@ -272,3 +272,170 @@ export interface AccessContext {
   bot: BotManifest;
   activeSpace: SpaceId;
 }
+
+// ============================================================================
+// Phase 2: Multi-Provider LLM Router, Usage Logging, Secret Store & Pairing
+// ============================================================================
+
+export const ConfigurableProviderNameSchema = z.enum([
+  'anthropic',
+  'openai',
+  'gemini',
+  'ollama',
+]);
+export type ConfigurableProviderName = z.infer<typeof ConfigurableProviderNameSchema>;
+
+export const LlmProviderNameSchema = z.enum([
+  'anthropic',
+  'openai',
+  'gemini',
+  'ollama',
+  'mock',
+]);
+export type LlmProviderName = z.infer<typeof LlmProviderNameSchema>;
+
+export const DEFAULT_PROVIDER_ENDPOINTS: Record<ConfigurableProviderName, string> = {
+  anthropic: 'https://api.anthropic.com',
+  openai: 'https://api.openai.com',
+  gemini: 'https://generativelanguage.googleapis.com',
+  ollama: 'http://127.0.0.1:11434',
+};
+
+export const DEFAULT_PROVIDER_MODELS: Record<ConfigurableProviderName, string> = {
+  anthropic: 'claude-sonnet-4-20250514',
+  openai: 'gpt-4o-mini',
+  gemini: 'gemini-2.5-flash',
+  ollama: 'llama3.3',
+};
+
+export const ProviderConfigInputSchema = z.object({
+  provider: ConfigurableProviderNameSchema,
+  apiKey: z.string().optional(),
+  baseUrl: z.string().url().optional(),
+  defaultModel: z.string().min(1).optional(),
+  enabled: z.boolean().default(true),
+});
+export type ProviderConfigInput = z.infer<typeof ProviderConfigInputSchema>;
+
+export const MaskedProviderStatusSchema = z.object({
+  provider: ConfigurableProviderNameSchema,
+  configured: z.boolean(),
+  enabled: z.boolean(),
+  baseUrl: z.string(),
+  defaultModel: z.string(),
+  maskedKey: z.string().nullable(),
+  updatedAt: z.string().datetime().nullable(),
+});
+export type MaskedProviderStatus = z.infer<typeof MaskedProviderStatusSchema>;
+
+export const UsageLogEntrySchema = z.object({
+  id: z.string().min(1),
+  timestamp: z.string().datetime(),
+  botId: z.string().min(1),
+  memberId: z.string().min(1),
+  spaceId: SpaceIdSchema,
+  provider: LlmProviderNameSchema,
+  model: z.string().min(1),
+  promptTokens: z.number().int().nonnegative(),
+  completionTokens: z.number().int().nonnegative(),
+  totalTokens: z.number().int().nonnegative(),
+  latencyMs: z.number().int().nonnegative(),
+});
+export type UsageLogEntry = z.infer<typeof UsageLogEntrySchema>;
+
+export const BotUsageSummarySchema = z.object({
+  botId: z.string().min(1),
+  requestCount: z.number().int().nonnegative(),
+  promptTokens: z.number().int().nonnegative(),
+  completionTokens: z.number().int().nonnegative(),
+  totalTokens: z.number().int().nonnegative(),
+  providers: z.record(z.string(), z.number().int().nonnegative()),
+});
+export type BotUsageSummary = z.infer<typeof BotUsageSummarySchema>;
+
+export const UsageSummaryResponseSchema = z.object({
+  totalRequests: z.number().int().nonnegative(),
+  totalTokens: z.number().int().nonnegative(),
+  bots: z.array(BotUsageSummarySchema),
+});
+export type UsageSummaryResponse = z.infer<typeof UsageSummaryResponseSchema>;
+
+export const BotToolNameSchema = z.enum([
+  'search_memory',
+  'remember_fact',
+  'create_item',
+  'request_approval',
+]);
+export type BotToolName = z.infer<typeof BotToolNameSchema>;
+
+export const BotToolCallSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  arguments: z.record(z.string(), z.unknown()).default({}),
+});
+export type BotToolCall = z.infer<typeof BotToolCallSchema>;
+
+export const UndoableActionRefSchema = z.object({
+  auditId: z.string().min(1),
+  action: z.string().min(1),
+  label: z.string().min(1),
+  spaceId: SpaceIdSchema,
+  undone: z.boolean().default(false),
+});
+export type UndoableActionRef = z.infer<typeof UndoableActionRefSchema>;
+
+export const PairingInviteCreateInputSchema = z.object({
+  memberId: z.string().regex(/^[a-z0-9_-]+$/),
+  deviceLabel: z.string().min(1).max(80),
+});
+export type PairingInviteCreateInput = z.infer<typeof PairingInviteCreateInputSchema>;
+
+export const PairingInviteRecordSchema = z.object({
+  id: z.string().min(1),
+  codeHint: z.string().min(1),
+  memberId: z.string().min(1),
+  deviceLabel: z.string().min(1),
+  createdByMemberId: z.string().min(1),
+  expiresAt: z.string().datetime(),
+  consumedAt: z.string().datetime().nullable(),
+  createdAt: z.string().datetime(),
+});
+export type PairingInviteRecord = z.infer<typeof PairingInviteRecordSchema>;
+
+export const PairedDeviceSchema = z.object({
+  id: z.string().min(1),
+  memberId: z.string().min(1),
+  deviceLabel: z.string().min(1),
+  createdByMemberId: z.string().min(1),
+  lastSeenAt: z.string().datetime().nullable(),
+  revokedAt: z.string().datetime().nullable(),
+  createdAt: z.string().datetime(),
+});
+export type PairedDevice = z.infer<typeof PairedDeviceSchema>;
+
+export const NetworkSettingsSchema = z.object({
+  lanSharingEnabled: z.boolean(),
+  host: z.string(),
+  port: z.number().int().positive(),
+  bindMode: z.enum(['local-only', 'lan']),
+  lanIp: z.string().nullable(),
+  pairingBaseUrl: z.string(),
+});
+export type NetworkSettings = z.infer<typeof NetworkSettingsSchema>;
+
+export const RealtimeEventTypeSchema = z.enum([
+  'hub:ready',
+  'chat.message',
+  'item.updated',
+  'item.needs_you',
+  'memory.changed',
+]);
+export type RealtimeEventType = z.infer<typeof RealtimeEventTypeSchema>;
+
+export const RealtimeEventSchema = z.object({
+  type: RealtimeEventTypeSchema,
+  spaceId: SpaceIdSchema.optional(),
+  payload: z.record(z.string(), z.unknown()),
+  timestamp: z.string().datetime(),
+});
+export type RealtimeEvent = z.infer<typeof RealtimeEventSchema>;

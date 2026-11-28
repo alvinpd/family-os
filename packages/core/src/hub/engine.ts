@@ -1,26 +1,43 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   canMemberAccessBot,
-  computeEffectiveSpaces,
   type AccessContext,
   type BotManifest,
-  type ChatMessage,
   type FamilyMember,
   type SpaceId,
 } from '@family-os/shared';
 import { HouseholdDatabase } from '../db/sqlite.js';
 import { PolicyRepository } from '../repository/policy-repository.js';
 import { BotWorkspaceLoader } from '../bots/workspace-loader.js';
+import { BotRunner, type BotChatResult } from '../bots/bot-runner.js';
+import { LlmRouter } from '../llm/llm-router.js';
+import { SecretStore } from '../secrets/secret-store.js';
+import { PairingManager } from '../pairing/pairing-manager.js';
 import { HubServer } from './server.js';
 
 export interface FamilyOsHubOptions {
   dataDir?: string;
   dbPath?: string;
   templatesDir?: string;
+  staticDir?: string;
   host?: string;
   port?: number;
   seedDemo?: boolean;
+  masterKey?: string | Buffer;
+  fetchImpl?: typeof fetch;
+}
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+function detectDefaultStaticDir(): string | undefined {
+  const candidates = [
+    path.resolve(__dirname, '../../../../apps/desktop/dist'),
+    path.resolve(process.cwd(), 'apps/desktop/dist'),
+  ];
+  return candidates.find((p) => fs.existsSync(path.join(p, 'index.html')));
 }
 
 /**
@@ -32,6 +49,10 @@ export class FamilyOsHub {
   public readonly db: HouseholdDatabase;
   public readonly repository: PolicyRepository;
   public readonly botLoader: BotWorkspaceLoader;
+  public readonly secretStore: SecretStore;
+  public readonly llmRouter: LlmRouter;
+  public readonly pairingManager: PairingManager;
+  public readonly botRunner: BotRunner;
   public readonly server: HubServer;
 
   constructor(options: FamilyOsHubOptions = {}) {
@@ -43,11 +64,43 @@ export class FamilyOsHub {
     this.botLoader = new BotWorkspaceLoader({
       botsDir: path.join(this.dataDir, 'bots'),
     });
-    this.server = new HubServer(this.repository, this.botLoader, {
-      host: options.host ?? '127.0.0.1',
-      port: options.port ?? 4848,
+    this.secretStore = new SecretStore({
       dataDir: this.dataDir,
+      masterKey: options.masterKey,
     });
+    this.llmRouter = new LlmRouter(this.secretStore, {
+      fetchImpl: options.fetchImpl,
+      repository: this.repository,
+    });
+    this.pairingManager = new PairingManager(
+      this.db,
+      this.repository,
+      this.secretStore
+    );
+
+    const persistedLan = this.repository.getHubSetting<boolean>('lan_sharing_enabled', false);
+    const resolvedHost = options.host ?? (persistedLan ? '0.0.0.0' : '127.0.0.1');
+
+    this.server = new HubServer(
+      this.repository,
+      this.botLoader,
+      this.secretStore,
+      this.pairingManager,
+      {
+        host: resolvedHost,
+        port: options.port ?? 4848,
+        dataDir: this.dataDir,
+        staticDir: options.staticDir ?? detectDefaultStaticDir(),
+      }
+    );
+
+    this.botRunner = new BotRunner(
+      this.repository,
+      this.botLoader,
+      this.llmRouter,
+      this.server
+    );
+    this.server.attachBotRunner(this.botRunner);
 
     try {
       this.repository.seedDefaults();
@@ -73,53 +126,20 @@ export class FamilyOsHub {
   }
 
   /**
-   * Generates a space-aware starter reply for local interactive chat before
-   * live LLM provider keys (Phase 2) are configured.
+   * Executes a live bot chat turn through `BotRunner` + `LlmRouter`.
    */
-  sendUserMessageAndReply(
+  async sendUserMessageAndReply(
     member: FamilyMember,
     bot: BotManifest,
     activeSpace: SpaceId,
     content: string
-  ): { userMessage: ChatMessage; botReply: ChatMessage } {
-    const ctx: AccessContext = { member, bot, activeSpace };
-    const userMessage = this.repository.addMessage(ctx, {
-      senderType: 'member',
-      senderId: member.id,
+  ): Promise<BotChatResult> {
+    return this.botRunner.runChat({
+      member,
+      botId: bot.id,
+      activeSpace,
       content,
     });
-
-    const effective = computeEffectiveSpaces(ctx);
-    const matchingMemories = this.repository.listMemoryEntries(ctx, false).slice(0, 2);
-    const memoryHint =
-      matchingMemories.length > 0
-        ? ` Grounded in ${matchingMemories.length} memory note(s) scoped strictly to [${effective.join(', ')}].`
-        : ` Scoped strictly to [${effective.join(', ')}].`;
-
-    let replyText: string;
-    if (bot.id === 'tutor') {
-      replyText = `Great question, ${member.displayName}! Let's work through it step by step (Socratic mode — hints only): what is the very first clue or known quantity in "${content.slice(0, 80)}"?${memoryHint}`;
-    } else if (bot.id === 'household-cfo') {
-      replyText = `[Parents-Only · ${activeSpace}] Noted for ${member.displayName}: "${content.slice(0, 80)}". Any payment or transfer will create a Tier 2/3 Needs You approval card before money moves.${memoryHint}`;
-    } else if (bot.id === 'home-ops') {
-      replyText = `[Home Ops · ${activeSpace}] Comfort controls (lights & thermostat) are Tier 1 reversible; exterior locks remain Tier 3 parents-only. Ready to help with "${content.slice(0, 80)}".${memoryHint}`;
-    } else {
-      replyText = `[${bot.name} · ${activeSpace}] Got it, ${member.displayName}! I logged your request ("${content.slice(0, 80)}") under space "${activeSpace}".${memoryHint}`;
-    }
-
-    const botReply = this.repository.addMessage(ctx, {
-      senderType: 'bot',
-      senderId: bot.id,
-      content: replyText,
-    });
-
-    this.server.broadcast({
-      type: 'message:created',
-      spaceId: activeSpace,
-      payload: { userMessage, botReply },
-    });
-
-    return { userMessage, botReply };
   }
 
   /**

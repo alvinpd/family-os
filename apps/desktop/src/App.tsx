@@ -4,19 +4,49 @@ import type {
   ChatMessage,
   HouseholdItem,
   MemoryEntry,
+  RealtimeEvent,
   SpaceId,
+  UndoableActionRef,
 } from '@family-os/shared';
-import { hubClient, type HubBootstrapState } from './api/hubClient';
+import {
+  clearDeviceToken,
+  getStoredDeviceToken,
+  hubClient,
+  type HubBootstrapState,
+} from './api/hubClient';
 import { TopBar } from './components/TopBar';
 import { LeftRail, type NavSection } from './components/LeftRail';
 import { BotWorkspacePanel } from './components/BotWorkspacePanel';
 import { ItemsInboxPanel } from './components/ItemsInboxPanel';
+import { SettingsPairingPanel } from './components/SettingsPairingPanel';
+import { MobilePwaView, PairingClaimScreen } from './components/MobilePwaView';
 import {
   AutomationsPlaceholderPanel,
   ConnectorsPlaceholderPanel,
 } from './components/PlaceholderPanels';
 
+function readInitialPairCode(): string | null {
+  if (typeof window === 'undefined') return null;
+  const params = new URLSearchParams(window.location.search);
+  return params.get('pair');
+}
+
+function isMobileRoute(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    window.location.pathname.startsWith('/mobile') ||
+    new URLSearchParams(window.location.search).get('mode') === 'mobile'
+  );
+}
+
 export const App: React.FC = () => {
+  const [pairCode, setPairCode] = useState<string | null>(() => readInitialPairCode());
+  const [needsManualPair, setNeedsManualPair] = useState(false);
+  const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false
+  );
+  const [forceDesktop, setForceDesktop] = useState(false);
+
   const [bootstrap, setBootstrap] = useState<HubBootstrapState | null>(null);
   const [activeBotId, setActiveBotId] = useState<string>('scheduler');
   const [activeSection, setActiveSection] = useState<NavSection>('bot');
@@ -24,12 +54,21 @@ export const App: React.FC = () => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
   const [items, setItems] = useState<HouseholdItem[]>([]);
+  const [undoableActions, setUndoableActions] = useState<UndoableActionRef[]>([]);
+  const [wsConnected, setWsConnected] = useState(false);
   const [aclNotice, setAclNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onResize = () => setIsNarrowViewport(window.innerWidth < 768);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   const loadBootstrap = useCallback(async (memberId?: string, spaceId?: SpaceId) => {
     try {
       setError(null);
+      setNeedsManualPair(false);
       const next = await hubClient.getBootstrapState(memberId, spaceId);
       setBootstrap(next);
 
@@ -49,6 +88,12 @@ export const App: React.FC = () => {
         );
       });
     } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status === 401) {
+        clearDeviceToken();
+        setNeedsManualPair(true);
+        return;
+      }
       setError(
         err instanceof Error
           ? `Could not connect to local @family-os/core hub (${err.message}). Start it with \`corepack pnpm hub\`.`
@@ -58,8 +103,10 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    void loadBootstrap();
-  }, [loadBootstrap]);
+    if (!pairCode) {
+      void loadBootstrap();
+    }
+  }, [loadBootstrap, pairCode]);
 
   const activeMember = useMemo(() => {
     if (!bootstrap) return null;
@@ -135,7 +182,70 @@ export const App: React.FC = () => {
     void loadSpaceData();
   }, [loadSpaceData]);
 
+  // Space-isolated live WebSocket subscription
+  useEffect(() => {
+    if (!bootstrap) return;
+    const disconnect = hubClient.connectWebSocket(bootstrap.activeMemberId, {
+      onStatusChange: setWsConnected,
+      onEvent: (event: RealtimeEvent) => {
+        if (event.type === 'hub:ready') return;
+        if (event.spaceId && event.spaceId !== bootstrap.activeSpaceId) return;
+
+        if (event.type === 'chat.message') {
+          const payload = event.payload as {
+            botId?: string;
+            userMessage?: ChatMessage;
+            botReply?: ChatMessage;
+            message?: ChatMessage;
+          };
+          if (payload.botId && payload.botId !== activeBotId) return;
+          setMessages((prev) => {
+            const ids = new Set(prev.map((m) => m.id));
+            const next = [...prev];
+            for (const candidate of [payload.userMessage, payload.botReply, payload.message]) {
+              if (candidate && !ids.has(candidate.id)) {
+                ids.add(candidate.id);
+                next.push(candidate);
+              }
+            }
+            return next;
+          });
+        } else if (event.type === 'item.updated' || event.type === 'item.needs_you') {
+          void loadSpaceData();
+        } else if (event.type === 'memory.changed') {
+          void loadSpaceData();
+        }
+      },
+    });
+
+    return disconnect;
+  }, [bootstrap, activeBotId, loadSpaceData]);
+
+  const handleClaimPairing = async (code: string, deviceLabel?: string) => {
+    await hubClient.claimPairingInvite(code, deviceLabel);
+    setPairCode(null);
+    setNeedsManualPair(false);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('pair');
+      window.history.replaceState({}, '', url.pathname + url.search);
+    }
+    await loadBootstrap();
+  };
+
+  const handleUnpair = () => {
+    clearDeviceToken();
+    setBootstrap(null);
+    setNeedsManualPair(true);
+  };
+
   const handleSelectMember = (memberId: string) => {
+    if (activeSection === 'settings') {
+      const target = bootstrap?.members.find((m) => m.id === memberId);
+      if (target && target.role !== 'parent') {
+        setActiveSection('bot');
+      }
+    }
     void loadBootstrap(memberId, bootstrap?.activeSpaceId);
   };
 
@@ -161,13 +271,34 @@ export const App: React.FC = () => {
 
   const handleSendMessage = async (content: string) => {
     if (!bootstrap) return;
-    const { userMessage, botReply } = await hubClient.sendMessage(
+    const res = await hubClient.sendMessage(
       bootstrap.activeMemberId,
       activeBotId,
       bootstrap.activeSpaceId,
       content
     );
-    setMessages((prev) => [...prev, userMessage, botReply]);
+    setMessages((prev) => {
+      const ids = new Set(prev.map((m) => m.id));
+      const next = [...prev];
+      if (!ids.has(res.userMessage.id)) next.push(res.userMessage);
+      if (!ids.has(res.botReply.id)) next.push(res.botReply);
+      return next;
+    });
+    if (res.undoableActions?.length) {
+      setUndoableActions((prev) => [...res.undoableActions, ...prev].slice(0, 8));
+    }
+    if (res.createdItems?.length || res.createdMemories?.length) {
+      void loadSpaceData();
+    }
+  };
+
+  const handleUndoAction = async (auditId: string) => {
+    if (!bootstrap) return;
+    await hubClient.undoAuditAction(bootstrap.activeMemberId, auditId);
+    setUndoableActions((prev) =>
+      prev.map((u) => (u.auditId === auditId ? { ...u, undone: true } : u))
+    );
+    void loadSpaceData();
   };
 
   const handleAddMemory = async (title: string, content: string) => {
@@ -204,6 +335,15 @@ export const App: React.FC = () => {
     setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
   };
 
+  if (pairCode || needsManualPair) {
+    return (
+      <PairingClaimScreen
+        initialCode={pairCode ?? ''}
+        onClaim={handleClaimPairing}
+      />
+    );
+  }
+
   if (error) {
     return (
       <div className="flex h-screen flex-col items-center justify-center gap-3 bg-slate-950 p-6 text-center">
@@ -230,6 +370,38 @@ export const App: React.FC = () => {
     );
   }
 
+  const isPairedMobile = bootstrap.authMode === 'bearer' || Boolean(getStoredDeviceToken());
+  const useMobileUi = !forceDesktop && (isMobileRoute() || isNarrowViewport || isPairedMobile);
+
+  if (useMobileUi) {
+    return (
+      <MobilePwaView
+        member={activeMember}
+        pairedDeviceLabel={bootstrap.pairedDevice?.deviceLabel ?? null}
+        wsConnected={wsConnected}
+        permittedSpaces={permittedSpaces}
+        activeSpaceId={bootstrap.activeSpaceId}
+        bots={bootstrap.bots}
+        activeBotId={activeBotId}
+        workspace={botWorkspace}
+        items={items}
+        messages={messages}
+        memories={memories}
+        undoableActions={undoableActions}
+        aclNotice={aclNotice}
+        canSwitchToDesktop={!isPairedMobile && !isNarrowViewport}
+        onSelectSpace={handleSelectSpace}
+        onSelectBot={handleSelectBot}
+        onSendMessage={handleSendMessage}
+        onAddMemory={handleAddMemory}
+        onApproveAsk={handleApproveAsk}
+        onUndoAction={handleUndoAction}
+        onSwitchToDesktop={() => setForceDesktop(true)}
+        onUnpair={handleUnpair}
+      />
+    );
+  }
+
   const needsYouCount = items.filter((item) => item.status === 'needs_you').length;
 
   return (
@@ -245,6 +417,7 @@ export const App: React.FC = () => {
 
       <div className="flex flex-1 overflow-hidden">
         <LeftRail
+          memberRole={activeMember.role}
           permittedSpaces={permittedSpaces}
           activeSpaceId={bootstrap.activeSpaceId}
           bots={bootstrap.bots}
@@ -264,9 +437,11 @@ export const App: React.FC = () => {
               workspace={botWorkspace}
               messages={messages}
               memories={memories}
+              undoableActions={undoableActions}
               aclNotice={aclNotice}
               onSendMessage={handleSendMessage}
               onAddMemory={handleAddMemory}
+              onUndoAction={handleUndoAction}
             />
           )}
 
@@ -276,6 +451,13 @@ export const App: React.FC = () => {
               activeSpaceId={bootstrap.activeSpaceId}
               items={items}
               onApproveAsk={handleApproveAsk}
+            />
+          )}
+
+          {activeSection === 'settings' && (
+            <SettingsPairingPanel
+              activeMember={activeMember}
+              members={bootstrap.members}
             />
           )}
 

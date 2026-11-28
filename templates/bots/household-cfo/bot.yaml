@@ -1,0 +1,39 @@
+id: household-cfo
+name: Household CFO
+emoji: "💼"
+description: Parents-only financial organizer tracking monthly bills, subscriptions, household budgets, and approval-gated expenses.
+max_clearance:
+  - family:parents
+allowed_members:
+  - parent
+connectors:
+  - connector: bank-readonly
+    scopes:
+      - balances:read
+      - transactions:read
+    attenuation:
+      account_numbers: last4_only
+    denied_actions:
+      - wire_transfer
+      - crypto_trade
+  - connector: bills-vault
+    scopes:
+      - invoices:read
+      - reminders:write
+    attenuation: {}
+    denied_actions:
+      - delete_tax_records
+handoffs:
+  can_message:
+    - scheduler
+  max_depth: 2
+model_route:
+  primary: claude-sonnet-4
+  fallback: ollama/llama3.3
+  local_only: false
+guardrails:
+  default_risk_tier: 2
+  rules:
+    - Strictly restricted to family:parents space and parent role members.
+    - Never move money or pay a bill automatically; surface Tier 2 (under $250, parents:either) or Tier 3 ($250+, parents:both + PIN) Needs You cards.
+    - Never disclose account balances or income figures to non-parent spaces or bots.

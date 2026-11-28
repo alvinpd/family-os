@@ -1,0 +1,225 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+
+export interface SqliteAdapter {
+  readonly dbPath: string;
+  readonly journalMode: string;
+  exec(sql: string): void;
+  all<T = Record<string, unknown>>(sql: string, params?: SQLInputValue[]): T[];
+  get<T = Record<string, unknown>>(sql: string, params?: SQLInputValue[]): T | undefined;
+  run(sql: string, params?: SQLInputValue[]): { changes: number | bigint; lastInsertRowid: number | bigint };
+  close(): void;
+}
+
+interface Migration {
+  version: number;
+  name: string;
+  sql: string;
+}
+
+const MIGRATIONS: Migration[] = [
+  {
+    version: 1,
+    name: 'initial_household_schema',
+    sql: `
+      CREATE TABLE IF NOT EXISTS members (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        role TEXT NOT NULL,
+        avatar_color TEXT NOT NULL DEFAULT '#6366f1',
+        allowed_spaces_json TEXT NOT NULL,
+        requires_pin INTEGER NOT NULL DEFAULT 0,
+        is_supervised INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS spaces (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        owner_member_id TEXT,
+        allowed_roles_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS items (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL,
+        space_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        created_by_member_id TEXT NOT NULL,
+        assigned_member_id TEXT,
+        priority TEXT NOT NULL DEFAULT 'normal',
+        needs_you_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (space_id) REFERENCES spaces(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_items_space_status ON items(space_id, status);
+
+      CREATE TABLE IF NOT EXISTS item_comments (
+        id TEXT PRIMARY KEY,
+        item_id TEXT NOT NULL,
+        space_id TEXT NOT NULL,
+        author_type TEXT NOT NULL,
+        author_id TEXT NOT NULL,
+        body TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (item_id) REFERENCES items(id) ON DELETE CASCADE,
+        FOREIGN KEY (space_id) REFERENCES spaces(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_item_comments_item_space ON item_comments(item_id, space_id);
+
+      CREATE TABLE IF NOT EXISTS messages (
+        id TEXT PRIMARY KEY,
+        space_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        sender_type TEXT NOT NULL,
+        sender_id TEXT NOT NULL,
+        content TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (space_id) REFERENCES spaces(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_messages_space_bot ON messages(space_id, bot_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS memory_entries (
+        id TEXT PRIMARY KEY,
+        space_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        created_by_member_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (space_id) REFERENCES spaces(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_memory_space_bot ON memory_entries(space_id, bot_id);
+
+      CREATE TABLE IF NOT EXISTS audit_log (
+        id TEXT PRIMARY KEY,
+        timestamp TEXT NOT NULL,
+        actor_member_id TEXT NOT NULL,
+        bot_id TEXT,
+        space_id TEXT,
+        action TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        risk_tier INTEGER NOT NULL DEFAULT 0,
+        reason TEXT NOT NULL DEFAULT '',
+        metadata_json TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_log(timestamp DESC);
+
+      CREATE TABLE IF NOT EXISTS jobs (
+        id TEXT PRIMARY KEY,
+        space_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        job_type TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        run_at TEXT NOT NULL,
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (space_id) REFERENCES spaces(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_jobs_status_run_at ON jobs(status, run_at);
+    `,
+  },
+];
+
+/**
+ * Node built-in `node:sqlite` (DatabaseSync) adapter with WAL mode and schema migrations.
+ * Runs natively on Node >= 22.14 and Electron without native C++ / node-gyp compilation.
+ */
+export class HouseholdDatabase implements SqliteAdapter {
+  public readonly dbPath: string;
+  public readonly journalMode: string;
+  private readonly db: DatabaseSync;
+  private closed = false;
+
+  constructor(dbPath: string = ':memory:') {
+    this.dbPath = dbPath;
+    if (dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
+
+    const modeRow = this.db.prepare('PRAGMA journal_mode = WAL;').get() as
+      | { journal_mode?: string }
+      | undefined;
+    this.journalMode = modeRow?.journal_mode ?? 'unknown';
+
+    this.runMigrations();
+  }
+
+  private runMigrations(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at TEXT NOT NULL
+      );
+    `);
+
+    const appliedRows = this.db
+      .prepare('SELECT version FROM schema_migrations')
+      .all() as Array<{ version: number }>;
+    const applied = new Set(appliedRows.map((r) => r.version));
+
+    for (const migration of MIGRATIONS) {
+      if (applied.has(migration.version)) {
+        continue;
+      }
+
+      this.db.exec('BEGIN IMMEDIATE;');
+      try {
+        this.db.exec(migration.sql);
+        this.db
+          .prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
+          .run(migration.version, migration.name, new Date().toISOString());
+        this.db.exec('COMMIT;');
+      } catch (err) {
+        this.db.exec('ROLLBACK;');
+        throw err;
+      }
+    }
+  }
+
+  exec(sql: string): void {
+    this.db.exec(sql);
+  }
+
+  all<T = Record<string, unknown>>(sql: string, params: SQLInputValue[] = []): T[] {
+    const stmt = this.db.prepare(sql);
+    return stmt.all(...params) as T[];
+  }
+
+  get<T = Record<string, unknown>>(sql: string, params: SQLInputValue[] = []): T | undefined {
+    const stmt = this.db.prepare(sql);
+    return stmt.get(...params) as T | undefined;
+  }
+
+  run(
+    sql: string,
+    params: SQLInputValue[] = []
+  ): { changes: number | bigint; lastInsertRowid: number | bigint } {
+    const stmt = this.db.prepare(sql);
+    return stmt.run(...params);
+  }
+
+  close(): void {
+    if (!this.closed) {
+      this.db.close();
+      this.closed = true;
+    }
+  }
+}

@@ -1,0 +1,34 @@
+id: home-ops
+name: Home Ops
+emoji: "🏠"
+description: Manages smart home comfort, lights, thermostats, and maintenance checklists while gating door locks and security to Tier 3 parents.
+max_clearance:
+  - family:shared
+allowed_members:
+  - all
+connectors:
+  - connector: home-assistant
+    scopes:
+      - lights:control
+      - climate:control
+      - sensors:read
+    attenuation:
+      smart_locks: tier3_parents_only
+      security_alarm: tier3_parents_only
+    denied_actions:
+      - unlock_doors_unverified
+      - disable_smoke_alerts
+handoffs:
+  can_message:
+    - scheduler
+  max_depth: 2
+model_route:
+  primary: gemini-2.5-flash
+  fallback: ollama/llama3.3
+  local_only: false
+guardrails:
+  default_risk_tier: 1
+  rules:
+    - Reading temperatures, energy usage, and door closed/open sensor state is Tier 0.
+    - Adjusting lights, scenes, or thermostat within 66-74°F is Tier 1 (reversible).
+    - Unlocking doors, opening the garage, or disarming security is strictly Tier 3 (parents only + Biometric/PIN verification).

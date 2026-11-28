@@ -1,0 +1,204 @@
+import React from 'react';
+import {
+  Bot,
+  CheckSquare,
+  FolderLock,
+  Layers,
+  Lock,
+  Plug,
+  Zap,
+} from 'lucide-react';
+import type { Space, SpaceId } from '@family-orca/shared';
+import type { BotRosterEntry } from '../../../shared/ipc';
+
+export type NavSection = 'bot' | 'items' | 'connectors' | 'automations';
+
+interface LeftRailProps {
+  permittedSpaces: Space[];
+  activeSpaceId: SpaceId;
+  bots: BotRosterEntry[];
+  activeBotId: string;
+  activeSection: NavSection;
+  needsYouCount: number;
+  onSelectSpace: (spaceId: SpaceId) => void;
+  onSelectBot: (botId: string) => void;
+  onSelectSection: (section: NavSection) => void;
+}
+
+export const LeftRail: React.FC<LeftRailProps> = ({
+  permittedSpaces,
+  activeSpaceId,
+  bots,
+  activeBotId,
+  activeSection,
+  needsYouCount,
+  onSelectSpace,
+  onSelectBot,
+  onSelectSection,
+}) => {
+  const accessibleBots = bots.filter((b) => b.accessible);
+  const restrictedBots = bots.filter((b) => !b.accessible);
+
+  return (
+    <aside className="flex w-68 shrink-0 flex-col border-r border-slate-800 bg-slate-900/50">
+      <div className="flex-1 space-y-5 overflow-y-auto p-3">
+        {/* Spaces */}
+        <section>
+          <div className="mb-1.5 flex items-center gap-1.5 px-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            <Layers className="h-3.5 w-3.5" />
+            <span>Spaces</span>
+          </div>
+          <div className="space-y-1">
+            {permittedSpaces.map((space) => {
+              const isSelected = space.id === activeSpaceId;
+              return (
+                <button
+                  key={space.id}
+                  type="button"
+                  onClick={() => onSelectSpace(space.id)}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                    isSelected
+                      ? 'bg-indigo-600/20 text-indigo-200 ring-1 ring-indigo-500/40'
+                      : 'text-slate-300 hover:bg-slate-800/70'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 truncate">
+                    {space.kind === 'parents' || space.kind === 'private' ? (
+                      <FolderLock className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                    ) : (
+                      <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-400" />
+                    )}
+                    <span className="truncate font-medium">{space.name}</span>
+                  </span>
+                  <span className="ml-2 font-mono text-[10px] text-slate-500">
+                    {space.kind}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* Household Navigation */}
+        <section>
+          <div className="mb-1.5 px-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            Household Hub
+          </div>
+          <div className="space-y-1">
+            <button
+              type="button"
+              onClick={() => onSelectSection('items')}
+              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                activeSection === 'items'
+                  ? 'bg-slate-800 text-white ring-1 ring-slate-700'
+                  : 'text-slate-300 hover:bg-slate-800/60'
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <CheckSquare className="h-3.5 w-3.5 text-indigo-400" />
+                <span>Items Inbox</span>
+              </span>
+              {needsYouCount > 0 && (
+                <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300 ring-1 ring-amber-500/40">
+                  {needsYouCount} Needs You
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onSelectSection('connectors')}
+              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                activeSection === 'connectors'
+                  ? 'bg-slate-800 text-white ring-1 ring-slate-700'
+                  : 'text-slate-300 hover:bg-slate-800/60'
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <Plug className="h-3.5 w-3.5 text-emerald-400" />
+                <span>Connectors</span>
+              </span>
+              <span className="text-[10px] text-slate-500">MCP</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onSelectSection('automations')}
+              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                activeSection === 'automations'
+                  ? 'bg-slate-800 text-white ring-1 ring-slate-700'
+                  : 'text-slate-300 hover:bg-slate-800/60'
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <Zap className="h-3.5 w-3.5 text-sky-400" />
+                <span>Automations</span>
+              </span>
+              <span className="text-[10px] text-slate-500">Soon</span>
+            </button>
+          </div>
+        </section>
+
+        {/* Bot Roster */}
+        <section>
+          <div className="mb-1.5 flex items-center gap-1.5 px-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            <Bot className="h-3.5 w-3.5" />
+            <span>Bot Roster</span>
+          </div>
+          <div className="space-y-1">
+            {accessibleBots.map((entry) => {
+              const isSelected = activeSection === 'bot' && entry.manifest.id === activeBotId;
+              const inActiveSpace = entry.effectiveSpaces.includes(activeSpaceId);
+              return (
+                <button
+                  key={entry.manifest.id}
+                  type="button"
+                  onClick={() => onSelectBot(entry.manifest.id)}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                    isSelected
+                      ? 'bg-slate-800 text-white ring-1 ring-slate-700'
+                      : 'text-slate-300 hover:bg-slate-800/60'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 truncate">
+                    <span>{entry.manifest.emoji}</span>
+                    <span className="truncate font-medium">{entry.manifest.name}</span>
+                  </span>
+                  {!inActiveSpace && (
+                    <span
+                      className="ml-1 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400"
+                      title={`Cleared for: ${entry.effectiveSpaces.join(', ')}`}
+                    >
+                      {entry.effectiveSpaces[0]?.split(':')[1]}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+
+            {restrictedBots.length > 0 && (
+              <div className="pt-2">
+                <div className="mb-1 px-2 text-[10px] font-medium uppercase tracking-wider text-slate-500">
+                  Restricted by ACL
+                </div>
+                {restrictedBots.map((entry) => (
+                  <div
+                    key={entry.manifest.id}
+                    className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs text-slate-500 opacity-70"
+                    title={entry.reason}
+                  >
+                    <span className="flex items-center gap-2 truncate">
+                      <span>{entry.manifest.emoji}</span>
+                      <span className="truncate">{entry.manifest.name}</span>
+                    </span>
+                    <Lock className="h-3 w-3 shrink-0 text-amber-500/70" />
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+    </aside>
+  );
+};

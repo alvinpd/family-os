@@ -1,0 +1,274 @@
+import { z } from 'zod';
+
+/**
+ * Household member roles ordered conceptually by trust/privilege.
+ */
+export const RoleSchema = z.enum(['parent', 'adult', 'teen', 'child', 'kiosk']);
+export type Role = z.infer<typeof RoleSchema>;
+
+/**
+ * Space identifiers enforce strict data isolation across the household:
+ * - `family:shared`          — Everyone in the household (including kiosk)
+ * - `family:parents`         — Parents only (finances, adult admin)
+ * - `member:<id>:private`    — Private to a single family member
+ * - `custom:<slug>`          — Custom household space
+ * - `kids:<slug>`            — Supervised kid spaces (e.g. `kids:study`)
+ */
+export const SPACE_ID_REGEX =
+  /^(family:(shared|parents)|member:[a-z0-9_-]+:private|(custom|kids):[a-z0-9_-]+)$/;
+
+export const SpaceIdSchema = z
+  .string()
+  .regex(
+    SPACE_ID_REGEX,
+    'Invalid SpaceId. Expected family:shared, family:parents, member:<id>:private, custom:<slug>, or kids:<slug>'
+  );
+export type SpaceId = z.infer<typeof SpaceIdSchema>;
+
+export const SpaceKindSchema = z.enum(['shared', 'parents', 'private', 'custom', 'kids']);
+export type SpaceKind = z.infer<typeof SpaceKindSchema>;
+
+export const SpaceSchema = z.object({
+  id: SpaceIdSchema,
+  kind: SpaceKindSchema,
+  name: z.string().min(1),
+  description: z.string().default(''),
+  ownerMemberId: z.string().min(1).nullable().optional(),
+  allowedRoles: z.array(RoleSchema).default([]),
+  createdAt: z.string().datetime().optional(),
+});
+export type Space = z.infer<typeof SpaceSchema>;
+
+export const FamilyMemberSchema = z.object({
+  id: z.string().regex(/^[a-z0-9_-]+$/, 'Member ID must be lowercase alphanumeric/slug'),
+  name: z.string().min(1),
+  displayName: z.string().min(1),
+  role: RoleSchema,
+  avatarColor: z.string().default('#6366f1'),
+  allowedSpaces: z.array(SpaceIdSchema).min(1),
+  requiresPin: z.boolean().default(false),
+  isSupervised: z.boolean().default(false),
+  createdAt: z.string().datetime().optional(),
+});
+export type FamilyMember = z.infer<typeof FamilyMemberSchema>;
+
+/**
+ * Action risk tiers:
+ * - 0: Read / Draft (no side effects)
+ * - 1: Reversible Write (executes with 1-tap undo)
+ * - 2: External / Moderate Risk (requires targeted `Needs You` approval)
+ * - 3: Critical / Financial / Security (requires PIN/Biometric and/or dual-parent approval)
+ */
+export const ActionRiskTierSchema = z.union([
+  z.literal(0),
+  z.literal(1),
+  z.literal(2),
+  z.literal(3),
+]);
+export type ActionRiskTier = z.infer<typeof ActionRiskTierSchema>;
+
+export const ConnectorScopeSchema = z.object({
+  connector: z.string().min(1),
+  scopes: z.array(z.string().min(1)).default([]),
+  attenuation: z.record(z.string(), z.string()).default({}),
+  denied_actions: z.array(z.string()).default([]),
+});
+export type ConnectorScope = z.infer<typeof ConnectorScopeSchema>;
+
+export const AllowedMemberRuleSchema = z
+  .string()
+  .regex(
+    /^(all|parent|adult|teen|child|kiosk|role:(parent|adult|teen|child|kiosk)|member:[a-z0-9_-]+)$/,
+    'Allowed member rule must be "all", a role name, "role:<role>", or "member:<id>"'
+  );
+export type AllowedMemberRule = z.infer<typeof AllowedMemberRuleSchema>;
+
+export const BotHandoffsSchema = z.object({
+  can_message: z.array(z.string().min(1)).default([]),
+  max_depth: z.number().int().min(1).max(6).default(3),
+});
+export type BotHandoffs = z.infer<typeof BotHandoffsSchema>;
+
+export const ModelRouteSchema = z.object({
+  primary: z.string().min(1),
+  fallback: z.string().min(1).optional(),
+  local_only: z.boolean().default(false),
+});
+export type ModelRoute = z.infer<typeof ModelRouteSchema>;
+
+export const BotGuardrailsSchema = z.object({
+  default_risk_tier: ActionRiskTierSchema.default(0),
+  rules: z.array(z.string()).default([]),
+});
+export type BotGuardrails = z.infer<typeof BotGuardrailsSchema>;
+
+export const BotManifestSchema = z.object({
+  id: z.string().regex(/^[a-z0-9_-]+$/, 'Bot ID must be lowercase slug'),
+  name: z.string().min(1),
+  emoji: z.string().default('🤖'),
+  description: z.string().default(''),
+  max_clearance: z.array(SpaceIdSchema).min(1),
+  allowed_members: z.array(AllowedMemberRuleSchema).min(1),
+  connectors: z.array(ConnectorScopeSchema).default([]),
+  handoffs: BotHandoffsSchema.default({ can_message: [], max_depth: 3 }),
+  model_route: ModelRouteSchema,
+  guardrails: BotGuardrailsSchema.default({ default_risk_tier: 0, rules: [] }),
+});
+export type BotManifest = z.infer<typeof BotManifestSchema>;
+
+export const BotWorkspaceSchema = z.object({
+  manifest: BotManifestSchema,
+  soulMd: z.string(),
+  memoryMd: z.string(),
+  skills: z.array(
+    z.object({
+      name: z.string(),
+      content: z.string(),
+    })
+  ),
+});
+export type BotWorkspace = z.infer<typeof BotWorkspaceSchema>;
+
+export const ItemStatusSchema = z.enum([
+  'in_progress',
+  'needs_you',
+  'waiting',
+  'done',
+  'canceled',
+]);
+export type ItemStatus = z.infer<typeof ItemStatusSchema>;
+
+export const NeedsYouTargetSchema = z
+  .string()
+  .regex(
+    /^(parents:either|parents:both|member:[a-z0-9_-]+)$/,
+    'Target must be "parents:either", "parents:both", or "member:<id>"'
+  );
+export type NeedsYouTarget = z.infer<typeof NeedsYouTargetSchema>;
+
+export const NeedsYouOptionSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  description: z.string().optional(),
+  style: z.enum(['primary', 'secondary', 'danger']).default('secondary'),
+});
+export type NeedsYouOption = z.infer<typeof NeedsYouOptionSchema>;
+
+export const NeedsYouApprovalSchema = z.object({
+  memberId: z.string().min(1),
+  optionId: z.string().min(1),
+  approvedAt: z.string().datetime(),
+  verifiedWithPin: z.boolean().default(false),
+});
+export type NeedsYouApproval = z.infer<typeof NeedsYouApprovalSchema>;
+
+export const NeedsYouAskSchema = z.object({
+  id: z.string().min(1),
+  question: z.string().min(1),
+  details: z.string().optional(),
+  target: NeedsYouTargetSchema,
+  options: z.array(NeedsYouOptionSchema).min(1),
+  riskTier: ActionRiskTierSchema.default(2),
+  approvals: z.array(NeedsYouApprovalSchema).default([]),
+  resolvedAt: z.string().datetime().nullable().optional(),
+  selectedOptionId: z.string().min(1).nullable().optional(),
+});
+export type NeedsYouAsk = z.infer<typeof NeedsYouAskSchema>;
+
+export const HouseholdItemSchema = z.object({
+  id: z.string().min(1),
+  title: z.string().min(1),
+  summary: z.string().default(''),
+  status: ItemStatusSchema,
+  spaceId: SpaceIdSchema,
+  botId: z.string().min(1),
+  createdByMemberId: z.string().min(1),
+  assignedMemberId: z.string().min(1).nullable().optional(),
+  priority: z.enum(['low', 'normal', 'high', 'urgent']).default('normal'),
+  needsYou: NeedsYouAskSchema.nullable().optional(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type HouseholdItem = z.infer<typeof HouseholdItemSchema>;
+
+export const ItemCommentSchema = z.object({
+  id: z.string().min(1),
+  itemId: z.string().min(1),
+  spaceId: SpaceIdSchema,
+  authorType: z.enum(['member', 'bot', 'system']),
+  authorId: z.string().min(1),
+  body: z.string().min(1),
+  createdAt: z.string().datetime(),
+});
+export type ItemComment = z.infer<typeof ItemCommentSchema>;
+
+export const ChatMessageSchema = z.object({
+  id: z.string().min(1),
+  spaceId: SpaceIdSchema,
+  botId: z.string().min(1),
+  senderType: z.enum(['member', 'bot', 'system']),
+  senderId: z.string().min(1),
+  content: z.string().min(1),
+  createdAt: z.string().datetime(),
+});
+export type ChatMessage = z.infer<typeof ChatMessageSchema>;
+
+export const MemoryEntrySchema = z.object({
+  id: z.string().min(1),
+  spaceId: SpaceIdSchema,
+  botId: z.string().min(1),
+  createdByMemberId: z.string().min(1),
+  title: z.string().min(1),
+  content: z.string().min(1),
+  tags: z.array(z.string()).default([]),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type MemoryEntry = z.infer<typeof MemoryEntrySchema>;
+
+export const InterBotEnvelopeSchema = z.object({
+  id: z.string().min(1),
+  fromBotId: z.string().min(1),
+  toBotId: z.string().min(1),
+  on_behalf_of: z.string().min(1),
+  activeSpace: SpaceIdSchema,
+  depth: z.number().int().min(1).default(1),
+  intent: z.string().min(1),
+  payload: z.record(z.string(), z.unknown()).default({}),
+  createdAt: z.string().datetime(),
+});
+export type InterBotEnvelope = z.infer<typeof InterBotEnvelopeSchema>;
+
+export const AuditLogEntrySchema = z.object({
+  id: z.string().min(1),
+  timestamp: z.string().datetime(),
+  actorMemberId: z.string().min(1),
+  botId: z.string().nullable().optional(),
+  spaceId: SpaceIdSchema.nullable().optional(),
+  action: z.string().min(1),
+  outcome: z.enum(['allowed', 'denied', 'pending_approval', 'error']),
+  riskTier: ActionRiskTierSchema.default(0),
+  reason: z.string().default(''),
+  metadata: z.record(z.string(), z.unknown()).default({}),
+});
+export type AuditLogEntry = z.infer<typeof AuditLogEntrySchema>;
+
+export const JobRecordSchema = z.object({
+  id: z.string().min(1),
+  spaceId: SpaceIdSchema,
+  botId: z.string().min(1),
+  jobType: z.string().min(1),
+  status: z.enum(['queued', 'running', 'completed', 'failed', 'canceled']),
+  runAt: z.string().datetime(),
+  payload: z.record(z.string(), z.unknown()).default({}),
+  lastError: z.string().nullable().optional(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type JobRecord = z.infer<typeof JobRecordSchema>;
+
+export interface AccessContext {
+  member: FamilyMember;
+  bot: BotManifest;
+  activeSpace: SpaceId;
+}

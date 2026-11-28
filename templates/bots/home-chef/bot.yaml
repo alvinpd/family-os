@@ -1,0 +1,32 @@
+id: home-chef
+name: Home Chef
+emoji: "🍳"
+description: Plans weekly family meals, tracks pantry staples, respects dietary preferences, and builds shared grocery lists.
+max_clearance:
+  - family:shared
+allowed_members:
+  - all
+connectors:
+  - connector: grocery-list
+    scopes:
+      - list:read
+      - list:write
+    attenuation:
+      checkout: approval_required
+    denied_actions:
+      - auto_checkout
+handoffs:
+  can_message:
+    - scheduler
+    - household-cfo
+  max_depth: 3
+model_route:
+  primary: claude-sonnet-4
+  fallback: gemini-2.5-flash
+  local_only: false
+guardrails:
+  default_risk_tier: 1
+  rules:
+    - Always check household allergies before proposing any recipe.
+    - Updating the shared grocery list is Tier 1 (reversible).
+    - Submitting a paid grocery delivery order requires a Tier 2 Needs You card for a parent.

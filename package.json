@@ -1,0 +1,25 @@
+{
+  "name": "family-orca",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "All-in-one desktop Family OS hub with zero-leakage space-scoped access control",
+  "packageManager": "pnpm@9.12.0",
+  "engines": {
+    "node": ">=22.14.0"
+  },
+  "scripts": {
+    "dev": "corepack pnpm --filter @family-orca/desktop dev",
+    "build": "corepack pnpm --filter @family-orca/shared build && corepack pnpm --filter @family-orca/core build && corepack pnpm --filter @family-orca/desktop build",
+    "typecheck": "corepack pnpm --filter @family-orca/shared build && corepack pnpm --filter @family-orca/core build && corepack pnpm -r typecheck",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "package:win": "corepack pnpm --filter @family-orca/desktop package:win",
+    "package:mac": "corepack pnpm --filter @family-orca/desktop package:mac"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.3",
+    "vitest": "^5.1.2"
+  }
+}

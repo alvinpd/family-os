@@ -6,7 +6,7 @@ import type {
   MemoryEntry,
   SpaceId,
 } from '@family-orca/shared';
-import type { HubBootstrapState } from '../../shared/ipc';
+import { hubClient, type HubBootstrapState } from './api/hubClient';
 import { TopBar } from './components/TopBar';
 import { LeftRail, type NavSection } from './components/LeftRail';
 import { BotWorkspacePanel } from './components/BotWorkspacePanel';
@@ -27,15 +27,10 @@ export const App: React.FC = () => {
   const [aclNotice, setAclNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const bridge = window.familyOrca;
-
-  const loadBootstrap = useCallback(
-    async (memberId?: string, spaceId?: SpaceId) => {
-      if (!bridge) {
-        setError('Electron IPC bridge (window.familyOrca) is unavailable in standalone browser mode.');
-        return;
-      }
-      const next = await bridge.getBootstrapState(memberId, spaceId);
+  const loadBootstrap = useCallback(async (memberId?: string, spaceId?: SpaceId) => {
+    try {
+      setError(null);
+      const next = await hubClient.getBootstrapState(memberId, spaceId);
       setBootstrap(next);
 
       const accessibleForSpace = next.bots.filter(
@@ -53,9 +48,14 @@ export const App: React.FC = () => {
           'scheduler'
         );
       });
-    },
-    [bridge]
-  );
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? `Could not connect to local @family-orca/core hub (${err.message}). Start it with \`corepack pnpm hub\`.`
+          : 'Could not connect to local @family-orca/core hub.'
+      );
+    }
+  }, []);
 
   useEffect(() => {
     void loadBootstrap();
@@ -63,7 +63,11 @@ export const App: React.FC = () => {
 
   const activeMember = useMemo(() => {
     if (!bootstrap) return null;
-    return bootstrap.members.find((m) => m.id === bootstrap.activeMemberId) ?? bootstrap.members[0] ?? null;
+    return (
+      bootstrap.members.find((m) => m.id === bootstrap.activeMemberId) ??
+      bootstrap.members[0] ??
+      null
+    );
   }, [bootstrap]);
 
   const permittedSpaces = useMemo(() => {
@@ -73,18 +77,17 @@ export const App: React.FC = () => {
   }, [bootstrap, activeMember]);
 
   const loadSpaceData = useCallback(async () => {
-    if (!bridge || !bootstrap || !activeMember) return;
+    if (!bootstrap || !activeMember) return;
     const { activeMemberId, activeSpaceId } = bootstrap;
     const botEntry = bootstrap.bots.find((b) => b.manifest.id === activeBotId);
 
-    // Load items using any bot cleared for the activeSpaceId
     const spaceBot =
       bootstrap.bots.find(
         (b) => b.accessible && b.effectiveSpaces.includes(activeSpaceId)
       )?.manifest.id ?? activeBotId;
 
     try {
-      const nextItems = await bridge.listItems(activeMemberId, spaceBot, activeSpaceId);
+      const nextItems = await hubClient.listItems(activeMemberId, spaceBot, activeSpaceId);
       setItems(nextItems);
     } catch {
       setItems([]);
@@ -95,13 +98,14 @@ export const App: React.FC = () => {
       setMessages([]);
       setMemories([]);
       setAclNotice(
-        botEntry?.reason ?? `Bot "${activeBotId}" is not accessible for ${activeMember.displayName}.`
+        botEntry?.reason ??
+          `Bot "${activeBotId}" is not accessible for ${activeMember.displayName}.`
       );
       return;
     }
 
     try {
-      const ws = await bridge.getBotWorkspace(activeMemberId, activeBotId);
+      const ws = await hubClient.getBotWorkspace(activeMemberId, activeBotId);
       setBotWorkspace(ws);
 
       if (!botEntry.effectiveSpaces.includes(activeSpaceId)) {
@@ -115,8 +119,8 @@ export const App: React.FC = () => {
 
       setAclNotice(null);
       const [nextMessages, nextMemories] = await Promise.all([
-        bridge.listMessages(activeMemberId, activeBotId, activeSpaceId),
-        bridge.listMemories(activeMemberId, activeBotId, activeSpaceId),
+        hubClient.listMessages(activeMemberId, activeBotId, activeSpaceId),
+        hubClient.listMemories(activeMemberId, activeBotId, activeSpaceId),
       ]);
       setMessages(nextMessages);
       setMemories(nextMemories);
@@ -125,7 +129,7 @@ export const App: React.FC = () => {
       setMessages([]);
       setMemories([]);
     }
-  }, [bridge, bootstrap, activeMember, activeBotId]);
+  }, [bootstrap, activeMember, activeBotId]);
 
   useEffect(() => {
     void loadSpaceData();
@@ -143,7 +147,6 @@ export const App: React.FC = () => {
   const handleSelectBot = (botId: string) => {
     setActiveBotId(botId);
     setActiveSection('bot');
-    // Auto-switch to a space this bot supports if current space is outside its clearance
     const entry = bootstrap?.bots.find((b) => b.manifest.id === botId);
     if (
       bootstrap &&
@@ -157,8 +160,8 @@ export const App: React.FC = () => {
   };
 
   const handleSendMessage = async (content: string) => {
-    if (!bridge || !bootstrap) return;
-    const { userMessage, botReply } = await bridge.sendMessage(
+    if (!bootstrap) return;
+    const { userMessage, botReply } = await hubClient.sendMessage(
       bootstrap.activeMemberId,
       activeBotId,
       bootstrap.activeSpaceId,
@@ -168,8 +171,8 @@ export const App: React.FC = () => {
   };
 
   const handleAddMemory = async (title: string, content: string) => {
-    if (!bridge || !bootstrap) return;
-    const created = await bridge.addMemory(
+    if (!bootstrap) return;
+    const created = await hubClient.addMemory(
       bootstrap.activeMemberId,
       activeBotId,
       bootstrap.activeSpaceId,
@@ -184,13 +187,13 @@ export const App: React.FC = () => {
     optionId: string,
     verifiedWithPin: boolean
   ) => {
-    if (!bridge || !bootstrap) return;
+    if (!bootstrap) return;
     const spaceBot =
       bootstrap.bots.find(
         (b) => b.accessible && b.effectiveSpaces.includes(bootstrap.activeSpaceId)
       )?.manifest.id ?? activeBotId;
 
-    const updated = await bridge.approveNeedsYou(
+    const updated = await hubClient.approveNeedsYou(
       bootstrap.activeMemberId,
       spaceBot,
       bootstrap.activeSpaceId,
@@ -203,16 +206,26 @@ export const App: React.FC = () => {
 
   if (error) {
     return (
-      <div className="flex h-full items-center justify-center bg-slate-950 p-6 text-sm text-rose-300">
-        {error}
+      <div className="flex h-screen flex-col items-center justify-center gap-3 bg-slate-950 p-6 text-center">
+        <div className="max-w-lg rounded-2xl border border-amber-500/30 bg-amber-500/10 p-5 text-xs text-amber-200">
+          <div className="text-sm font-semibold text-amber-100">Waiting for Local Family Orca Hub</div>
+          <p className="mt-2 leading-relaxed">{error}</p>
+          <button
+            type="button"
+            onClick={() => void loadBootstrap()}
+            className="mt-4 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
+          >
+            Retry Connection
+          </button>
+        </div>
       </div>
     );
   }
 
   if (!bootstrap || !activeMember) {
     return (
-      <div className="flex h-full items-center justify-center bg-slate-950 text-xs text-slate-400">
-        Starting embedded Family Orca Hub…
+      <div className="flex h-screen items-center justify-center bg-slate-950 text-xs text-slate-400">
+        Connecting to embedded Family Orca Hub…
       </div>
     );
   }
@@ -226,6 +239,7 @@ export const App: React.FC = () => {
         activeMember={activeMember}
         activeSpaceId={bootstrap.activeSpaceId}
         hubUrl={bootstrap.hubUrl}
+        runtimeLabel={bootstrap.runtimeLabel}
         onSelectMember={handleSelectMember}
       />
 

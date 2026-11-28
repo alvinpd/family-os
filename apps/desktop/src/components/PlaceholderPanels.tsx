@@ -22,7 +22,7 @@ export const ConnectorsPlaceholderPanel: React.FC = () => {
       icon: Wallet,
       status: 'Phase 2 · Parents Only',
       scope: 'account_numbers: last4_only',
-      detail: 'Encrypted via OS Keychain / Windows DPAPI; accessible only inside family:parents.',
+      detail: 'Encrypted via OS Keychain / Windows Credential Manager; accessible only inside family:parents.',
     },
   ];
 
@@ -36,7 +36,7 @@ export const ConnectorsPlaceholderPanel: React.FC = () => {
           </div>
           <h1 className="mt-2 text-lg font-semibold text-white">Household Connectors</h1>
           <p className="text-xs text-slate-400">
-            Credentials live in macOS Keychain / Windows DPAPI and are attenuated per bot manifest before any tool executes.
+            Credentials live in macOS Keychain / Windows Credential Manager and are attenuated per bot manifest before any tool executes.
           </p>
         </div>
 

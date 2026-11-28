@@ -157,7 +157,8 @@ export const ItemsInboxPanel: React.FC<ItemsInboxPanelProps> = ({
 
                       {ask.resolvedAt ? (
                         <div className="mt-3 text-xs font-medium text-emerald-400">
-                          Resolved — selected option: <span className="font-mono">{ask.selectedOptionId}</span>
+                          Resolved — selected option:{' '}
+                          <span className="font-mono">{ask.selectedOptionId}</span>
                         </div>
                       ) : memberIsBlocked ? (
                         <div className="mt-3 flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/80 px-3 py-2 text-xs text-slate-400">

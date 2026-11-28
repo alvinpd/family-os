@@ -6,6 +6,7 @@ node_modules/
 dist/
 out/
 release/
+target/
 *.tsbuildinfo
 
 # Local runtime state & databases

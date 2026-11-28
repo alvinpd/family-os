@@ -7,6 +7,7 @@ interface TopBarProps {
   activeMember: FamilyMember & { effectivePermittedSpaces: SpaceId[] };
   activeSpaceId: SpaceId;
   hubUrl: string;
+  runtimeLabel: string;
   onSelectMember: (memberId: string) => void;
 }
 
@@ -21,6 +22,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   activeMember,
   activeSpaceId,
   hubUrl,
+  runtimeLabel,
   onSelectMember,
 }) => {
   const spaceStyle =
@@ -36,7 +38,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           </div>
           <div>
             <div className="text-sm font-semibold leading-tight text-slate-100">Family Orca</div>
-            <div className="text-[11px] leading-tight text-slate-400">Desktop Family Hub</div>
+            <div className="text-[11px] leading-tight text-slate-400">{runtimeLabel}</div>
           </div>
         </div>
 

@@ -9,7 +9,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { Space, SpaceId } from '@family-orca/shared';
-import type { BotRosterEntry } from '../../../shared/ipc';
+import type { BotRosterEntry } from '../api/hubClient';
 
 export type NavSection = 'bot' | 'items' | 'connectors' | 'automations';
 

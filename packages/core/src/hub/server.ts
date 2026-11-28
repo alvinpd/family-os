@@ -202,6 +202,24 @@ export class HubServer {
         });
       }
 
+      // PUT /api/bots/:botId/memory
+      const botMemMatch = /^\/api\/bots\/([a-z0-9_-]+)\/memory$/.exec(pathname);
+      if (method === 'PUT' && botMemMatch) {
+        const member = this.resolveMember(req, url);
+        if (member.role !== 'parent') {
+          throw new AccessDeniedError('Editing bot MEMORY.md requires a parent profile.', {
+            actorMemberId: member.id,
+            botId: botMemMatch[1]!,
+          });
+        }
+        const body = await this.readJsonBody(req);
+        const updated = this.botLoader.updateMemoryMd(
+          botMemMatch[1]!,
+          String(body.memoryMd ?? '')
+        );
+        return this.sendJson(res, 200, updated);
+      }
+
       // GET /api/items
       if (method === 'GET' && pathname === '/api/items') {
         const ctx = this.resolveAccessContext(req, url);
@@ -279,6 +297,46 @@ export class HubServer {
         });
         this.broadcast({ type: 'message:created', spaceId: message.spaceId, payload: { message } });
         return this.sendJson(res, 201, { message });
+      }
+
+      // POST /api/chat (user message + space-aware bot reply)
+      if (method === 'POST' && pathname === '/api/chat') {
+        const ctx = this.resolveAccessContext(req, url);
+        const body = await this.readJsonBody(req);
+        const content = String(body.content ?? '');
+        const userMessage = this.repository.addMessage(ctx, {
+          senderType: 'member',
+          senderId: ctx.member.id,
+          content,
+        });
+        const memories = this.repository.listMemoryEntries(ctx, false).slice(0, 2);
+        const memoryHint =
+          memories.length > 0
+            ? ` Grounded in ${memories.length} memory note(s) scoped strictly to [${ctx.activeSpace}].`
+            : ` Scoped strictly to [${ctx.activeSpace}].`;
+
+        let replyText: string;
+        if (ctx.bot.id === 'tutor') {
+          replyText = `Great question, ${ctx.member.displayName}! Let's work through it step by step (Socratic mode — hints only): what is the very first clue or known quantity in "${content.slice(0, 80)}"?${memoryHint}`;
+        } else if (ctx.bot.id === 'household-cfo') {
+          replyText = `[Parents-Only · ${ctx.activeSpace}] Noted for ${ctx.member.displayName}: "${content.slice(0, 80)}". Any payment or transfer will create a Tier 2/3 Needs You approval card before money moves.${memoryHint}`;
+        } else if (ctx.bot.id === 'home-ops') {
+          replyText = `[Home Ops · ${ctx.activeSpace}] Comfort controls (lights & thermostat) are Tier 1 reversible; exterior locks remain Tier 3 parents-only. Ready to help with "${content.slice(0, 80)}".${memoryHint}`;
+        } else {
+          replyText = `[${ctx.bot.name} · ${ctx.activeSpace}] Got it, ${ctx.member.displayName}! I logged your request ("${content.slice(0, 80)}") under space "${ctx.activeSpace}".${memoryHint}`;
+        }
+
+        const botReply = this.repository.addMessage(ctx, {
+          senderType: 'bot',
+          senderId: ctx.bot.id,
+          content: replyText,
+        });
+        this.broadcast({
+          type: 'message:created',
+          spaceId: ctx.activeSpace,
+          payload: { userMessage, botReply },
+        });
+        return this.sendJson(res, 201, { userMessage, botReply });
       }
 
       // GET /api/audit

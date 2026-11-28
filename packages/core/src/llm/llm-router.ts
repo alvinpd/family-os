@@ -729,6 +729,22 @@ export class LlmRouter {
         name: 'search_memory',
         arguments: { query: query || latestUserMsg.slice(0, 40) },
       });
+    } else if (
+      allowedToolNames.has('handoff_to_bot') &&
+      /\bhandoff\s+to\s+([a-z0-9_-]+)\b/i.test(latestUserMsg)
+    ) {
+      const match = /\bhandoff\s+to\s+([a-z0-9_-]+)(?:\s*:\s*(.+))?/i.exec(latestUserMsg);
+      const toBotId = match?.[1]?.toLowerCase() ?? 'home-chef';
+      const detail = match?.[2]?.trim() || latestUserMsg;
+      toolCalls.push({
+        id: `tc_mock_handoff_${crypto.randomUUID().slice(0, 6)}`,
+        name: 'handoff_to_bot',
+        arguments: {
+          toBotId,
+          subject: `Handoff to ${toBotId}`,
+          body: detail,
+        },
+      });
     }
 
     const displayName = request.memberDisplayName ?? request.memberId;

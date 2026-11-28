@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Bot,
   CheckSquare,
+  FileLock2,
   FolderLock,
   Layers,
   Lock,
@@ -12,7 +13,13 @@ import {
 import type { Role, Space, SpaceId } from '@family-os/shared';
 import type { BotRosterEntry } from '../api/hubClient';
 
-export type NavSection = 'bot' | 'items' | 'settings' | 'connectors' | 'automations';
+export type NavSection =
+  | 'bot'
+  | 'items'
+  | 'automations'
+  | 'vault'
+  | 'connectors'
+  | 'settings';
 
 interface LeftRailProps {
   memberRole: Role;
@@ -22,6 +29,7 @@ interface LeftRailProps {
   activeBotId: string;
   activeSection: NavSection;
   needsYouCount: number;
+  openSuggestionsCount?: number;
   onSelectSpace: (spaceId: SpaceId) => void;
   onSelectBot: (botId: string) => void;
   onSelectSection: (section: NavSection) => void;
@@ -35,6 +43,7 @@ export const LeftRail: React.FC<LeftRailProps> = ({
   activeBotId,
   activeSection,
   needsYouCount,
+  openSuggestionsCount = 0,
   onSelectSpace,
   onSelectBot,
   onSelectSection,
@@ -128,6 +137,22 @@ export const LeftRail: React.FC<LeftRailProps> = ({
 
             <button
               type="button"
+              onClick={() => onSelectSection('vault')}
+              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                activeSection === 'vault'
+                  ? 'bg-slate-800 text-white ring-1 ring-slate-700'
+                  : 'text-slate-300 hover:bg-slate-800/60'
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <FileLock2 className="h-3.5 w-3.5 text-amber-400" />
+                <span>File Vault</span>
+              </span>
+              <span className="text-[10px] text-slate-400">FTS5</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => onSelectSection('connectors')}
               className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
                 activeSection === 'connectors'
@@ -137,9 +162,9 @@ export const LeftRail: React.FC<LeftRailProps> = ({
             >
               <span className="flex items-center gap-2">
                 <Plug className="h-3.5 w-3.5 text-emerald-400" />
-                <span>Connectors</span>
+                <span>Connectors & Handoffs</span>
               </span>
-              <span className="text-[10px] text-slate-500">MCP</span>
+              <span className="text-[10px] text-slate-400">MCP</span>
             </button>
 
             <button
@@ -155,7 +180,13 @@ export const LeftRail: React.FC<LeftRailProps> = ({
                 <Zap className="h-3.5 w-3.5 text-sky-400" />
                 <span>Automations</span>
               </span>
-              <span className="text-[10px] text-slate-500">Soon</span>
+              {openSuggestionsCount > 0 ? (
+                <span className="rounded-full bg-sky-500/20 px-2 py-0.5 text-[10px] font-semibold text-sky-300 ring-1 ring-sky-500/40">
+                  {openSuggestionsCount} Ideas
+                </span>
+              ) : (
+                <span className="text-[10px] text-emerald-400/90">Live</span>
+              )}
             </button>
           </div>
         </section>

@@ -191,6 +191,110 @@ const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    version: 3,
+    name: 'phase3_automations_vault_orchestration',
+    sql: `
+      CREATE TABLE IF NOT EXISTS automations (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        space_id TEXT NOT NULL,
+        created_by_member_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        trigger_event TEXT,
+        cron_expr TEXT,
+        deadline_at TEXT,
+        prompt TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        once INTEGER NOT NULL DEFAULT 0,
+        last_run_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (space_id) REFERENCES spaces(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_automations_space_enabled ON automations(space_id, enabled);
+      CREATE INDEX IF NOT EXISTS idx_automations_kind_event ON automations(kind, trigger_event, enabled);
+
+      CREATE TABLE IF NOT EXISTS automation_runs (
+        id TEXT PRIMARY KEY,
+        automation_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        space_id TEXT NOT NULL,
+        triggered_by TEXT NOT NULL,
+        event_name TEXT,
+        status TEXT NOT NULL,
+        output TEXT NOT NULL DEFAULT '',
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        started_at TEXT NOT NULL,
+        completed_at TEXT,
+        FOREIGN KEY (automation_id) REFERENCES automations(id) ON DELETE CASCADE,
+        FOREIGN KEY (space_id) REFERENCES spaces(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_automation_runs_auto_ts ON automation_runs(automation_id, started_at DESC);
+
+      CREATE TABLE IF NOT EXISTS suggestions (
+        id TEXT PRIMARY KEY,
+        space_id TEXT NOT NULL,
+        bot_id TEXT NOT NULL,
+        source TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        rationale TEXT NOT NULL DEFAULT '',
+        priority TEXT NOT NULL DEFAULT 'normal',
+        status TEXT NOT NULL DEFAULT 'open',
+        promoted_item_id TEXT,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (space_id) REFERENCES spaces(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_suggestions_space_status ON suggestions(space_id, status);
+
+      CREATE TABLE IF NOT EXISTS vault_documents (
+        id TEXT PRIMARY KEY,
+        space_id TEXT NOT NULL,
+        uploaded_by TEXT NOT NULL,
+        filename TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        sha256 TEXT NOT NULL,
+        encrypted_rel_path TEXT NOT NULL,
+        extracted_text TEXT NOT NULL DEFAULT '',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (space_id) REFERENCES spaces(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_vault_space_created ON vault_documents(space_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_vault_space_sha256 ON vault_documents(space_id, sha256);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS vault_fts USING fts5(
+        doc_id UNINDEXED,
+        filename,
+        extracted_text,
+        tags
+      );
+
+      CREATE TABLE IF NOT EXISTS inter_bot_messages (
+        id TEXT PRIMARY KEY,
+        from_bot_id TEXT NOT NULL,
+        to_bot_id TEXT NOT NULL,
+        on_behalf_of_member_id TEXT NOT NULL,
+        space_id TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'handoff',
+        subject TEXT NOT NULL,
+        body TEXT NOT NULL,
+        item_id TEXT,
+        depth INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL,
+        response_body TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (space_id) REFERENCES spaces(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_inter_bot_space_ts ON inter_bot_messages(space_id, created_at DESC);
+    `,
+  },
 ];
 
 /**

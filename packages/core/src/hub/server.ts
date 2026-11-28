@@ -5,21 +5,33 @@ import type { AddressInfo } from 'node:net';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   ConfigurableProviderNameSchema,
+  ConnectorConfigInputSchema,
+  ConnectorIdSchema,
   PairingInviteCreateInputSchema,
   SpaceIdSchema,
+  SuggestionStatusSchema,
+  VaultUploadInputSchema,
   canMemberAccessBot,
   resolveMemberPermittedSpaces,
   type AccessContext,
+  type AutomationCreateInput,
+  type AutomationUpdateInput,
   type BotManifest,
   type FamilyMember,
   type NetworkSettings,
   type PairedDevice,
   type RealtimeEvent,
+  type RealtimeEventType,
   type SpaceId,
 } from '@family-os/shared';
+import type { AutomationEngine } from '../automations/automation-engine.js';
+import type { HubEventBus } from '../automations/event-bus.js';
+import type { LookAroundRunner } from '../automations/look-around.js';
 import type { BotWorkspaceLoader } from '../bots/workspace-loader.js';
 import type { BotRunner, BotRunnerEventSink } from '../bots/bot-runner.js';
+import type { ConnectorGateway } from '../connectors/connector-gateway.js';
 import { PrivacyBlockedError } from '../llm/llm-router.js';
+import type { InterBotOrchestrator } from '../orchestration/inter-bot-orchestrator.js';
 import {
   PairingManager,
   UnauthorizedError,
@@ -27,9 +39,12 @@ import {
 } from '../pairing/pairing-manager.js';
 import {
   AccessDeniedError,
+  NotFoundError,
   type PolicyRepository,
 } from '../repository/policy-repository.js';
 import type { SecretStore } from '../secrets/secret-store.js';
+import type { EncryptedVault } from '../vault/encrypted-vault.js';
+import type { LocalFolderWatcher } from '../vault/folder-watcher.js';
 
 export interface HubServerOptions {
   host?: string;
@@ -93,6 +108,15 @@ export class HubServer implements BotRunnerEventSink {
   private readonly wsSessions = new Map<WebSocket, WsClientSession>();
   private boundPort = 0;
   private botRunner: BotRunner | null = null;
+  private phase3: {
+    automationEngine: AutomationEngine;
+    lookAroundRunner: LookAroundRunner;
+    vault: EncryptedVault;
+    folderWatcher: LocalFolderWatcher;
+    connectorGateway: ConnectorGateway;
+    orchestrator: InterBotOrchestrator;
+    eventBus: HubEventBus;
+  } | null = null;
 
   constructor(
     private readonly repository: PolicyRepository,
@@ -109,6 +133,18 @@ export class HubServer implements BotRunnerEventSink {
 
   attachBotRunner(runner: BotRunner): void {
     this.botRunner = runner;
+  }
+
+  attachPhase3Services(services: {
+    automationEngine: AutomationEngine;
+    lookAroundRunner: LookAroundRunner;
+    vault: EncryptedVault;
+    folderWatcher: LocalFolderWatcher;
+    connectorGateway: ConnectorGateway;
+    orchestrator: InterBotOrchestrator;
+    eventBus: HubEventBus;
+  }): void {
+    this.phase3 = services;
   }
 
   get address(): { host: string; port: number; url: string; wsUrl: string } {
@@ -201,7 +237,7 @@ export class HubServer implements BotRunnerEventSink {
   }
 
   emitSpaceEvent(event: {
-    type: 'chat.message' | 'item.updated' | 'item.needs_you' | 'memory.changed';
+    type: RealtimeEventType;
     spaceId: SpaceId;
     payload: Record<string, unknown>;
   }): void {
@@ -356,7 +392,7 @@ export class HubServer implements BotRunnerEventSink {
       'Access-Control-Allow-Headers',
       'Content-Type, Authorization, x-member-id, x-bot-id, x-space-id'
     );
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
 
     if (req.method === 'OPTIONS') {
       res.statusCode = 204;
@@ -531,7 +567,25 @@ export class HubServer implements BotRunnerEventSink {
           spaceId: item.spaceId,
           payload: { action: 'created', item, auditId: auditEntry.id },
         });
+        if (item.status === 'needs_you' && item.needsYou && this.phase3?.eventBus) {
+          await this.phase3.eventBus.emit('item.needs_you_created', {
+            itemId: item.id,
+            spaceId: item.spaceId,
+            botId: item.botId,
+            title: item.title,
+            riskTier: item.needsYou.riskTier,
+            target: item.needsYou.target,
+          });
+        }
         return this.sendJson(res, 201, { item, auditId: auditEntry.id });
+      }
+
+      // GET /api/items/:itemId/comments
+      const commentsMatch = /^\/api\/items\/([a-z0-9_-]+)\/comments$/.exec(pathname);
+      if (method === 'GET' && commentsMatch) {
+        const ctx = this.resolveAccessContext(req, url);
+        const comments = this.repository.listItemComments(ctx, commentsMatch[1]!);
+        return this.sendJson(res, 200, { itemId: commentsMatch[1], comments });
       }
 
       // POST /api/items/:itemId/approve
@@ -812,8 +866,343 @@ export class HubServer implements BotRunnerEventSink {
         return this.sendJson(res, 200, { revoked: true, device: revoked });
       }
 
+      // -----------------------------------------------------------------------
+      // Phase 3: Event-Driven Automations, Deadline Waits & Look-Around Suggestions
+      // -----------------------------------------------------------------------
+
+      // GET /api/automations
+      if (method === 'GET' && pathname === '/api/automations') {
+        const auth = this.authenticateRequest(req, url);
+        const p3 = this.requirePhase3();
+        const rawSpace = url.searchParams.get('spaceId');
+        const spaceId = rawSpace ? SpaceIdSchema.parse(rawSpace) : undefined;
+        const automations = p3.automationEngine.listAutomations(auth.member, spaceId);
+        return this.sendJson(res, 200, { automations });
+      }
+
+      // POST /api/automations
+      if (method === 'POST' && pathname === '/api/automations') {
+        const auth = this.authenticateRequest(req, url);
+        const p3 = this.requirePhase3();
+        const body = await this.readJsonBody(req);
+        const spaceFallback =
+          (typeof body.spaceId === 'string' && body.spaceId) ||
+          (req.headers['x-space-id'] as string | undefined) ||
+          url.searchParams.get('spaceId') ||
+          'family:shared';
+        const automation = p3.automationEngine.createAutomation(auth.member, {
+          ...body,
+          spaceId: spaceFallback,
+        } as AutomationCreateInput);
+        return this.sendJson(res, 201, { automation });
+      }
+
+      // GET /api/automations/runs
+      if (method === 'GET' && pathname === '/api/automations/runs') {
+        const auth = this.authenticateRequest(req, url);
+        const p3 = this.requirePhase3();
+        const automationId = url.searchParams.get('automationId') ?? undefined;
+        const runs = p3.automationEngine.listRuns(auth.member, automationId);
+        return this.sendJson(res, 200, { runs });
+      }
+
+      // POST /api/automations/:id/trigger
+      const autoTriggerMatch = /^\/api\/automations\/([a-z0-9_-]+)\/trigger$/.exec(pathname);
+      if (method === 'POST' && autoTriggerMatch) {
+        const auth = this.authenticateRequest(req, url);
+        const p3 = this.requirePhase3();
+        const run = await p3.automationEngine.triggerManual(auth.member, autoTriggerMatch[1]!);
+        return this.sendJson(res, 200, { run });
+      }
+
+      // PATCH / DELETE /api/automations/:id
+      const autoMatch = /^\/api\/automations\/([a-z0-9_-]+)$/.exec(pathname);
+      if (autoMatch && method === 'PATCH') {
+        const auth = this.authenticateRequest(req, url);
+        const p3 = this.requirePhase3();
+        const body = await this.readJsonBody(req);
+        const automation = p3.automationEngine.updateAutomation(
+          auth.member,
+          autoMatch[1]!,
+          body as AutomationUpdateInput
+        );
+        return this.sendJson(res, 200, { automation });
+      }
+      if (autoMatch && method === 'DELETE') {
+        const auth = this.authenticateRequest(req, url);
+        const p3 = this.requirePhase3();
+        const deleted = p3.automationEngine.deleteAutomation(auth.member, autoMatch[1]!);
+        return this.sendJson(res, 200, { deleted });
+      }
+
+      // GET /api/suggestions
+      if (method === 'GET' && pathname === '/api/suggestions') {
+        const auth = this.authenticateRequest(req, url);
+        const p3 = this.requirePhase3();
+        const rawSpace = url.searchParams.get('spaceId');
+        const rawStatus = url.searchParams.get('status');
+        const spaceId = rawSpace ? SpaceIdSchema.parse(rawSpace) : undefined;
+        const status = rawStatus ? SuggestionStatusSchema.parse(rawStatus) : undefined;
+        const suggestions = p3.lookAroundRunner.listSuggestions(auth.member, {
+          spaceId,
+          status,
+        });
+        return this.sendJson(res, 200, { suggestions });
+      }
+
+      // POST /api/suggestions/look-around
+      if (method === 'POST' && pathname === '/api/suggestions/look-around') {
+        const auth = this.authenticateRequest(req, url);
+        const p3 = this.requirePhase3();
+        const body = await this.readJsonBody(req);
+        const rawSpace =
+          (typeof body.spaceId === 'string' && body.spaceId) ||
+          url.searchParams.get('spaceId') ||
+          undefined;
+        const spaceId = rawSpace ? SpaceIdSchema.parse(rawSpace) : undefined;
+        const result = await p3.lookAroundRunner.runLookAround(auth.member, { spaceId });
+        return this.sendJson(res, 200, result);
+      }
+
+      // POST /api/suggestions/:id/promote
+      const suggestPromoteMatch = /^\/api\/suggestions\/([a-z0-9_-]+)\/promote$/.exec(pathname);
+      if (method === 'POST' && suggestPromoteMatch) {
+        const auth = this.authenticateRequest(req, url);
+        const p3 = this.requirePhase3();
+        const result = p3.lookAroundRunner.promoteSuggestion(
+          auth.member,
+          suggestPromoteMatch[1]!
+        );
+        return this.sendJson(res, 200, result);
+      }
+
+      // POST /api/suggestions/:id/dismiss
+      const suggestDismissMatch = /^\/api\/suggestions\/([a-z0-9_-]+)\/dismiss$/.exec(pathname);
+      if (method === 'POST' && suggestDismissMatch) {
+        const auth = this.authenticateRequest(req, url);
+        const p3 = this.requirePhase3();
+        const suggestion = p3.lookAroundRunner.dismissSuggestion(
+          auth.member,
+          suggestDismissMatch[1]!
+        );
+        return this.sendJson(res, 200, { suggestion });
+      }
+
+      // -----------------------------------------------------------------------
+      // Phase 3: Encrypted Space-Scoped File Vault & FTS5 Search
+      // -----------------------------------------------------------------------
+
+      // GET /api/vault/documents
+      if (method === 'GET' && pathname === '/api/vault/documents') {
+        const auth = this.authenticateRequest(req, url);
+        const p3 = this.requirePhase3();
+        const rawSpace = url.searchParams.get('spaceId');
+        const spaceId = rawSpace ? SpaceIdSchema.parse(rawSpace) : undefined;
+        const q = url.searchParams.get('q') ?? undefined;
+        const documents = p3.vault.listDocuments(auth.member, { spaceId, query: q });
+        return this.sendJson(res, 200, { documents });
+      }
+
+      // POST /api/vault/documents
+      if (method === 'POST' && pathname === '/api/vault/documents') {
+        const auth = this.authenticateRequest(req, url);
+        const p3 = this.requirePhase3();
+        const body = await this.readJsonBody(req);
+        const contentBase64 =
+          typeof body.contentBase64 === 'string' && body.contentBase64.length > 0
+            ? body.contentBase64
+            : typeof body.contentText === 'string'
+              ? Buffer.from(body.contentText, 'utf8').toString('base64')
+              : '';
+        const parsed = VaultUploadInputSchema.parse({
+          filename: body.filename,
+          mimeType: body.mimeType ?? 'text/plain',
+          spaceId:
+            body.spaceId ??
+            (req.headers['x-space-id'] as string | undefined) ??
+            'family:shared',
+          contentBase64,
+          tags: Array.isArray(body.tags) ? body.tags.map(String) : [],
+          metadata:
+            body.metadata && typeof body.metadata === 'object'
+              ? (body.metadata as Record<string, unknown>)
+              : undefined,
+        });
+        const content = Buffer.from(parsed.contentBase64, 'base64');
+        const document = await p3.vault.uploadDocument(auth.member, {
+          filename: parsed.filename,
+          mimeType: parsed.mimeType,
+          spaceId: parsed.spaceId,
+          content,
+          tags: parsed.tags,
+          metadata: parsed.metadata,
+        });
+        return this.sendJson(res, 201, { document });
+      }
+
+      // GET /api/vault/documents/:id/download
+      const vaultDownloadMatch = /^\/api\/vault\/documents\/([a-z0-9_-]+)\/download$/.exec(
+        pathname
+      );
+      if (method === 'GET' && vaultDownloadMatch) {
+        const auth = this.authenticateRequest(req, url);
+        const p3 = this.requirePhase3();
+        const { document, content } = p3.vault.downloadDocument(
+          auth.member,
+          vaultDownloadMatch[1]!
+        );
+        const safeName = document.filename.replace(/["\r\n]/g, '_');
+        res.setHeader('Content-Type', document.mimeType || 'application/octet-stream');
+        res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+        res.setHeader('Content-Length', String(content.byteLength));
+        res.statusCode = 200;
+        res.end(content);
+        return;
+      }
+
+      // DELETE /api/vault/documents/:id
+      const vaultDocMatch = /^\/api\/vault\/documents\/([a-z0-9_-]+)$/.exec(pathname);
+      if (method === 'DELETE' && vaultDocMatch) {
+        const auth = this.authenticateRequest(req, url);
+        const p3 = this.requirePhase3();
+        const deleted = p3.vault.deleteDocument(auth.member, vaultDocMatch[1]!);
+        return this.sendJson(res, 200, { deleted });
+      }
+
+      // -----------------------------------------------------------------------
+      // Phase 3: Token-Isolated MCP & Connector Gateway
+      // -----------------------------------------------------------------------
+
+      // GET /api/connectors (Parents-only, masked config only)
+      if (method === 'GET' && pathname === '/api/connectors') {
+        const auth = this.authenticateRequest(req, url);
+        const p3 = this.requirePhase3();
+        const connectors = p3.connectorGateway.listMaskedConnectors(auth.member);
+        return this.sendJson(res, 200, { connectors });
+      }
+
+      // PUT /api/connectors or PUT /api/connectors/:id (Parents-only)
+      const connectorIdMatch = /^\/api\/connectors\/([a-z0-9_-]+)$/.exec(pathname);
+      if (method === 'PUT' && (pathname === '/api/connectors' || connectorIdMatch)) {
+        const auth = this.authenticateRequest(req, url);
+        const p3 = this.requirePhase3();
+        const body = await this.readJsonBody(req);
+        const rawId = connectorIdMatch?.[1] ?? body.connectorId ?? body.id;
+        const parsed = ConnectorConfigInputSchema.parse({
+          ...body,
+          connectorId: ConnectorIdSchema.parse(rawId),
+        });
+        const connector = p3.connectorGateway.saveConnectorConfig(auth.member, parsed);
+        return this.sendJson(res, 200, { connector });
+      }
+
+      // DELETE /api/connectors or DELETE /api/connectors/:id (Parents-only)
+      if (method === 'DELETE' && (pathname === '/api/connectors' || connectorIdMatch)) {
+        const auth = this.authenticateRequest(req, url);
+        const p3 = this.requirePhase3();
+        const body = await this.readJsonBody(req);
+        const rawId =
+          connectorIdMatch?.[1] ??
+          url.searchParams.get('id') ??
+          body.connectorId ??
+          body.id;
+        const deleted = p3.connectorGateway.deleteConnectorConfig(
+          auth.member,
+          String(rawId ?? '')
+        );
+        return this.sendJson(res, 200, {
+          deleted,
+          connectors: p3.connectorGateway.listMaskedConnectors(auth.member),
+        });
+      }
+
+      // POST /api/connectors/:id/invoke (Authenticated, bot.yaml ACL & Risk Tier gated)
+      const connectorInvokeMatch = /^\/api\/connectors\/([a-z0-9_-]+)\/invoke$/.exec(pathname);
+      if (method === 'POST' && connectorInvokeMatch) {
+        const body = await this.readJsonBody(req);
+        const ctx = this.resolveAccessContext(req, url, body);
+        const p3 = this.requirePhase3();
+        const toolName = String(body.toolName ?? body.tool ?? '').trim();
+        if (!toolName) {
+          return this.sendJson(res, 400, {
+            error: 'Bad Request',
+            message: 'Connector toolName is required.',
+          });
+        }
+        const args =
+          body.args && typeof body.args === 'object'
+            ? (body.args as Record<string, unknown>)
+            : {};
+        const result = await p3.connectorGateway.invokeConnectorTool(
+          ctx,
+          connectorInvokeMatch[1]!,
+          toolName,
+          args,
+          { verifiedWithPin: Boolean(body.verifiedWithPin) }
+        );
+        const statusCode =
+          result.outcome === 'denied' ? 403 : result.outcome === 'pending_approval' ? 202 : 200;
+        return this.sendJson(res, statusCode, result);
+      }
+
+      // -----------------------------------------------------------------------
+      // Phase 3: ACL-Propagating Inter-Bot Orchestration
+      // -----------------------------------------------------------------------
+
+      // GET /api/orchestration/messages
+      if (method === 'GET' && pathname === '/api/orchestration/messages') {
+        const auth = this.authenticateRequest(req, url);
+        const p3 = this.requirePhase3();
+        const rawSpace = url.searchParams.get('spaceId');
+        const spaceId = rawSpace ? SpaceIdSchema.parse(rawSpace) : undefined;
+        const messages = p3.orchestrator.listMessages(auth.member, spaceId);
+        return this.sendJson(res, 200, { messages });
+      }
+
+      // POST /api/orchestration/messages
+      if (method === 'POST' && pathname === '/api/orchestration/messages') {
+        const auth = this.authenticateRequest(req, url);
+        const p3 = this.requirePhase3();
+        const body = await this.readJsonBody(req);
+        const spaceId = SpaceIdSchema.parse(
+          body.spaceId ??
+            (req.headers['x-space-id'] as string | undefined) ??
+            url.searchParams.get('spaceId') ??
+            'family:shared'
+        );
+        const fromBotId = String(
+          body.fromBotId ?? (req.headers['x-bot-id'] as string | undefined) ?? 'scheduler'
+        );
+        const toBotId = String(body.toBotId ?? '').trim();
+        if (!toBotId) {
+          return this.sendJson(res, 400, {
+            error: 'Bad Request',
+            message: 'toBotId is required for inter-bot orchestration.',
+          });
+        }
+        const result = await p3.orchestrator.send({
+          fromBotId,
+          toBotId,
+          // Always bind on_behalf_of to authenticated member (never trust spoofed body values)
+          onBehalfOfMemberId: auth.member.id,
+          spaceId,
+          kind:
+            body.kind === 'request' ||
+            body.kind === 'reply' ||
+            body.kind === 'notification'
+              ? body.kind
+              : 'handoff',
+          subject: String(body.subject ?? `Handoff from ${fromBotId}`),
+          body: String(body.body ?? body.intent ?? ''),
+          itemId: typeof body.itemId === 'string' && body.itemId ? body.itemId : undefined,
+          depth: typeof body.depth === 'number' ? body.depth : undefined,
+        });
+        return this.sendJson(res, 201, result);
+      }
+
       this.sendJson(res, 404, { error: 'Not Found', path: pathname });
     } catch (error) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
       if (error instanceof UnauthorizedError) {
         this.sendJson(res, 401, { error: 'Unauthorized', message: error.message });
         return;
@@ -831,20 +1220,37 @@ export class HubServer implements BotRunnerEventSink {
         this.sendJson(res, 403, { error: 'Forbidden', message: error.message });
         return;
       }
+      if (error instanceof NotFoundError) {
+        this.sendJson(res, 404, { error: 'Not Found', message: error.message });
+        return;
+      }
       const message = error instanceof Error ? error.message : 'Internal server error';
       this.sendJson(res, 400, { error: 'Bad Request', message });
     }
   }
 
-  private resolveAccessContext(req: http.IncomingMessage, url: URL): AccessContext {
+  private requirePhase3() {
+    if (!this.phase3) {
+      throw new Error('Phase 3 services are not initialized on HubServer.');
+    }
+    return this.phase3;
+  }
+
+  private resolveAccessContext(
+    req: http.IncomingMessage,
+    url: URL,
+    body?: Record<string, unknown>
+  ): AccessContext {
     const auth = this.authenticateRequest(req, url);
     const botId =
       (req.headers['x-bot-id'] as string | undefined) ??
       url.searchParams.get('botId') ??
+      (typeof body?.botId === 'string' ? body.botId : undefined) ??
       'scheduler';
     const rawSpaceId =
       (req.headers['x-space-id'] as string | undefined) ??
       url.searchParams.get('spaceId') ??
+      (typeof body?.spaceId === 'string' ? body.spaceId : undefined) ??
       'family:shared';
 
     const activeSpace = SpaceIdSchema.parse(rawSpaceId);

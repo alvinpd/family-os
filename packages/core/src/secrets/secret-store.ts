@@ -139,6 +139,17 @@ export class SecretStore {
       .digest();
   }
 
+  /**
+   * Derives a dedicated 32-byte domain-separated subkey from the master key
+   * (e.g. for EncryptedVault AES-256-GCM file encryption).
+   */
+  deriveSubkey(purpose: string): Buffer {
+    return crypto
+      .createHmac('sha256', this.masterKey)
+      .update(`family-os:subkey:${purpose}`)
+      .digest();
+  }
+
   private readVault(): EncryptedVaultFile {
     if (!fs.existsSync(this.secretsFilePath)) {
       return { version: 1, cipher: 'aes-256-gcm', entries: {} };

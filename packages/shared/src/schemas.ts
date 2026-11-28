@@ -365,6 +365,7 @@ export const BotToolNameSchema = z.enum([
   'remember_fact',
   'create_item',
   'request_approval',
+  'handoff_to_bot',
 ]);
 export type BotToolName = z.infer<typeof BotToolNameSchema>;
 
@@ -429,6 +430,10 @@ export const RealtimeEventTypeSchema = z.enum([
   'item.updated',
   'item.needs_you',
   'memory.changed',
+  'automation.triggered',
+  'suggestion.updated',
+  'vault.updated',
+  'orchestration.message',
 ]);
 export type RealtimeEventType = z.infer<typeof RealtimeEventTypeSchema>;
 
@@ -439,3 +444,203 @@ export const RealtimeEventSchema = z.object({
   timestamp: z.string().datetime(),
 });
 export type RealtimeEvent = z.infer<typeof RealtimeEventSchema>;
+
+// ============================================================================
+// Phase 3: Automations, Look-Around Suggestions, Encrypted Vault, Connectors & Inter-Bot Orchestration
+// ============================================================================
+
+export const AutomationKindSchema = z.enum(['event', 'cron', 'wait']);
+export type AutomationKind = z.infer<typeof AutomationKindSchema>;
+
+export const HubEventNameSchema = z.enum([
+  'vault.file_uploaded',
+  'item.needs_you_created',
+  'chat.mentioned',
+  'connector.calendar_conflict',
+  'connector.home_alert',
+]);
+export type HubEventName = z.infer<typeof HubEventNameSchema>;
+
+export const AutomationSchema = z.object({
+  id: z.string().min(1),
+  kind: AutomationKindSchema,
+  botId: z.string().min(1),
+  spaceId: SpaceIdSchema,
+  createdByMemberId: z.string().min(1),
+  name: z.string().min(1),
+  triggerEvent: HubEventNameSchema.nullable().optional(),
+  cronExpr: z.string().nullable().optional(),
+  deadlineAt: z.string().datetime().nullable().optional(),
+  prompt: z.string().min(1),
+  enabled: z.boolean(),
+  once: z.boolean(),
+  lastRunAt: z.string().datetime().nullable().optional(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type Automation = z.infer<typeof AutomationSchema>;
+
+export const AutomationCreateInputSchema = z.object({
+  kind: AutomationKindSchema,
+  botId: z.string().min(1),
+  spaceId: SpaceIdSchema,
+  name: z.string().min(1),
+  triggerEvent: HubEventNameSchema.nullable().optional(),
+  cronExpr: z.string().min(1).nullable().optional(),
+  deadlineAt: z.string().datetime().nullable().optional(),
+  prompt: z.string().min(1),
+  enabled: z.boolean().default(true),
+  once: z.boolean().optional(),
+});
+export type AutomationCreateInput = z.infer<typeof AutomationCreateInputSchema>;
+
+export const AutomationUpdateInputSchema = z.object({
+  name: z.string().min(1).optional(),
+  triggerEvent: HubEventNameSchema.nullable().optional(),
+  cronExpr: z.string().min(1).nullable().optional(),
+  deadlineAt: z.string().datetime().nullable().optional(),
+  prompt: z.string().min(1).optional(),
+  enabled: z.boolean().optional(),
+  once: z.boolean().optional(),
+});
+export type AutomationUpdateInput = z.infer<typeof AutomationUpdateInputSchema>;
+
+export const AutomationTriggeredBySchema = z.enum(['event', 'deadline', 'cron', 'manual']);
+export type AutomationTriggeredBy = z.infer<typeof AutomationTriggeredBySchema>;
+
+export const AutomationRunOutcomeSchema = z.enum(['succeeded', 'failed', 'skipped']);
+export type AutomationRunOutcome = z.infer<typeof AutomationRunOutcomeSchema>;
+
+export const AutomationRunSchema = z.object({
+  id: z.string().min(1),
+  automationId: z.string().min(1),
+  botId: z.string().min(1),
+  spaceId: SpaceIdSchema,
+  triggeredBy: AutomationTriggeredBySchema,
+  eventName: z.string().nullable().optional(),
+  status: AutomationRunOutcomeSchema,
+  output: z.string().default(''),
+  metadata: z.record(z.string(), z.unknown()).default({}),
+  startedAt: z.string().datetime(),
+  completedAt: z.string().datetime().nullable().optional(),
+});
+export type AutomationRun = z.infer<typeof AutomationRunSchema>;
+
+export const SuggestionStatusSchema = z.enum(['open', 'dismissed', 'promoted']);
+export type SuggestionStatus = z.infer<typeof SuggestionStatusSchema>;
+
+export const SuggestionSourceSchema = z.enum(['items', 'vault', 'calendar', 'look_around']);
+export type SuggestionSource = z.infer<typeof SuggestionSourceSchema>;
+
+export const SuggestionSchema = z.object({
+  id: z.string().min(1),
+  spaceId: SpaceIdSchema,
+  botId: z.string().min(1),
+  source: SuggestionSourceSchema,
+  title: z.string().min(1),
+  summary: z.string().default(''),
+  rationale: z.string().default(''),
+  priority: z.enum(['low', 'normal', 'high', 'urgent']).default('normal'),
+  status: SuggestionStatusSchema,
+  promotedItemId: z.string().nullable().optional(),
+  metadata: z.record(z.string(), z.unknown()).default({}),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type Suggestion = z.infer<typeof SuggestionSchema>;
+
+export const VaultDocumentSchema = z.object({
+  id: z.string().min(1),
+  spaceId: SpaceIdSchema,
+  uploadedBy: z.string().min(1),
+  filename: z.string().min(1),
+  mimeType: z.string().min(1),
+  sizeBytes: z.number().int().nonnegative(),
+  sha256: z.string().min(1),
+  encryptedRelPath: z.string().min(1),
+  extractedText: z.string().default(''),
+  tags: z.array(z.string()).default([]),
+  metadata: z.record(z.string(), z.unknown()).default({}),
+  snippet: z.string().optional(),
+  createdAt: z.string().datetime(),
+});
+export type VaultDocument = z.infer<typeof VaultDocumentSchema>;
+
+export const VaultUploadInputSchema = z.object({
+  filename: z.string().min(1),
+  mimeType: z.string().min(1).default('text/plain'),
+  spaceId: SpaceIdSchema,
+  contentBase64: z.string().min(1),
+  tags: z.array(z.string()).default([]),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+});
+export type VaultUploadInput = z.infer<typeof VaultUploadInputSchema>;
+
+export const ConnectorIdSchema = z.enum(['calendar', 'home-assistant', 'local-inbox']);
+export type ConnectorId = z.infer<typeof ConnectorIdSchema>;
+
+export const ConnectorConfigInputSchema = z.object({
+  connectorId: ConnectorIdSchema,
+  enabled: z.boolean().default(true),
+  baseUrl: z.string().optional(),
+  apiToken: z.string().optional(),
+  username: z.string().optional(),
+  watchDir: z.string().optional(),
+  targetSpaceId: SpaceIdSchema.optional(),
+  settings: z.record(z.string(), z.unknown()).optional(),
+});
+export type ConnectorConfigInput = z.infer<typeof ConnectorConfigInputSchema>;
+
+export const MaskedConnectorStatusSchema = z.object({
+  id: ConnectorIdSchema,
+  name: z.string().min(1),
+  description: z.string(),
+  configured: z.boolean(),
+  enabled: z.boolean(),
+  mode: z.enum(['live', 'mock']),
+  baseUrl: z.string(),
+  maskedToken: z.string().nullable(),
+  watchDir: z.string().nullable().optional(),
+  targetSpaceId: SpaceIdSchema.nullable().optional(),
+  attenuationBadges: z.array(z.string()).default([]),
+  availableTools: z.array(z.string()).default([]),
+  updatedAt: z.string().datetime().nullable(),
+});
+export type MaskedConnectorStatus = z.infer<typeof MaskedConnectorStatusSchema>;
+
+export const ConnectorInvocationResultSchema = z.object({
+  connectorId: ConnectorIdSchema,
+  toolName: z.string().min(1),
+  outcome: z.enum(['allowed', 'pending_approval', 'denied']),
+  riskTier: ActionRiskTierSchema,
+  attenuated: z.boolean(),
+  appliedAttenuations: z.array(z.string()).default([]),
+  reason: z.string(),
+  data: z.unknown().optional(),
+  approvalItem: HouseholdItemSchema.optional(),
+  auditId: z.string().optional(),
+});
+export type ConnectorInvocationResult = z.infer<typeof ConnectorInvocationResultSchema>;
+
+export const InterBotMessageKindSchema = z.enum(['handoff', 'request', 'reply', 'notification']);
+export type InterBotMessageKind = z.infer<typeof InterBotMessageKindSchema>;
+
+export const InterBotMessageStatusSchema = z.enum(['completed', 'denied', 'failed']);
+export type InterBotMessageStatus = z.infer<typeof InterBotMessageStatusSchema>;
+
+export const InterBotMessageRecordSchema = z.object({
+  id: z.string().min(1),
+  fromBotId: z.string().min(1),
+  toBotId: z.string().min(1),
+  onBehalfOfMemberId: z.string().min(1),
+  spaceId: SpaceIdSchema,
+  kind: InterBotMessageKindSchema,
+  subject: z.string().min(1),
+  body: z.string().min(1),
+  itemId: z.string().nullable().optional(),
+  depth: z.number().int().min(1),
+  status: InterBotMessageStatusSchema,
+  responseBody: z.string().nullable().optional(),
+  createdAt: z.string().datetime(),
+});
+export type InterBotMessageRecord = z.infer<typeof InterBotMessageRecordSchema>;

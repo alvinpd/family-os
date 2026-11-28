@@ -49,6 +49,15 @@ export class AccessDeniedError extends Error {
   }
 }
 
+export class NotFoundError extends Error {
+  public readonly statusCode = 404;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'NotFoundError';
+  }
+}
+
 export interface CreateItemInput {
   title: string;
   summary?: string;

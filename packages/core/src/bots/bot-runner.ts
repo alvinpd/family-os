@@ -15,12 +15,15 @@ import {
   type NeedsYouAsk,
   type NeedsYouOption,
   type NeedsYouTarget,
+  type RealtimeEventType,
   type SpaceId,
   type UndoableActionRef,
   type UsageLogEntry,
 } from '@family-os/shared';
+import type { HubEventBus } from '../automations/event-bus.js';
 import type { BotWorkspaceLoader } from './workspace-loader.js';
 import type { LlmRouter, LlmToolDefinition } from '../llm/llm-router.js';
+import type { InterBotOrchestrator } from '../orchestration/inter-bot-orchestrator.js';
 import {
   AccessDeniedError,
   type PolicyRepository,
@@ -54,7 +57,7 @@ export interface BotChatResult {
 
 export interface BotRunnerEventSink {
   emitSpaceEvent(event: {
-    type: 'chat.message' | 'item.updated' | 'item.needs_you' | 'memory.changed';
+    type: RealtimeEventType;
     spaceId: SpaceId;
     payload: Record<string, unknown>;
   }): void;
@@ -129,6 +132,22 @@ export const INTERNAL_BOT_TOOLS: LlmToolDefinition[] = [
       required: ['title', 'question'],
     },
   },
+  {
+    name: 'handoff_to_bot',
+    description:
+      'Delegate or hand off a request to another household bot while propagating on_behalf_of member identity and hop depth.',
+    parameters: {
+      type: 'object',
+      properties: {
+        toBotId: { type: 'string', description: 'Target bot ID (e.g. home-chef, home-ops, household-cfo).' },
+        subject: { type: 'string', description: 'Short handoff subject.' },
+        body: { type: 'string', description: 'Task or question details for the target bot.' },
+        spaceId: { type: 'string', description: 'Optional target SpaceId (defaults to activeSpace).' },
+        itemId: { type: 'string', description: 'Optional linked HouseholdItem ID to update with progress comments.' },
+      },
+      required: ['toBotId', 'subject', 'body'],
+    },
+  },
 ];
 
 const DEFAULT_APPROVAL_OPTIONS: NeedsYouOption[] = [
@@ -171,6 +190,9 @@ function parseApprovalOptions(raw: unknown): NeedsYouOption[] {
  * - Evaluates every structured LLM tool call through `evaluateActionTier` (Tier 0 / 1 / 2 / 3).
  */
 export class BotRunner {
+  private orchestrator?: InterBotOrchestrator;
+  private eventBus?: HubEventBus;
+
   constructor(
     private readonly repository: PolicyRepository,
     private readonly botLoader: BotWorkspaceLoader,
@@ -178,12 +200,22 @@ export class BotRunner {
     private readonly eventSink?: BotRunnerEventSink
   ) {}
 
+  attachOrchestrator(orchestrator: InterBotOrchestrator): void {
+    this.orchestrator = orchestrator;
+  }
+
+  attachEventBus(eventBus: HubEventBus): void {
+    this.eventBus = eventBus;
+  }
+
   async runChat(input: {
     member: FamilyMember;
     botId: string;
     activeSpace: SpaceId;
     content: string;
     localOnlyOverride?: boolean;
+    handoffDepth?: number;
+    readOnly?: boolean;
   }): Promise<BotChatResult> {
     const workspace = this.botLoader.loadBot(input.botId);
     const bot = workspace.manifest;
@@ -238,6 +270,29 @@ export class BotRunner {
       content: input.content,
     });
 
+    if (this.eventBus) {
+      const mentions = Array.from(
+        new Set(
+          (input.content.match(/@([a-z0-9_-]+)/gi) ?? []).map((m) =>
+            m.slice(1).toLowerCase()
+          )
+        )
+      );
+      const knownBots = this.botLoader.getManifestMap();
+      for (const mentionedBotId of mentions) {
+        if (mentionedBotId !== bot.id && knownBots.has(mentionedBotId)) {
+          await this.eventBus.emit('chat.mentioned', {
+            spaceId: input.activeSpace,
+            fromBotId: bot.id,
+            mentionedBotId,
+            memberId: input.member.id,
+            messageId: userMessage.id,
+            content: input.content,
+          });
+        }
+      }
+    }
+
     // 3. Build system context strictly from SOUL.md, MEMORY.md, and PolicyRepository memories
     const scopedMemories = this.repository.listMemoryEntries(ctx, false);
     const systemPrompt = this.buildSystemPrompt(
@@ -262,7 +317,7 @@ export class BotRunner {
       spaceId: input.activeSpace,
       systemPrompt,
       messages: history,
-      tools: INTERNAL_BOT_TOOLS,
+      tools: input.readOnly ? [] : INTERNAL_BOT_TOOLS,
       localOnly: input.localOnlyOverride,
     });
 
@@ -273,7 +328,10 @@ export class BotRunner {
     const undoableActions: UndoableActionRef[] = [];
 
     for (const call of completion.toolCalls) {
-      const toolResult = this.executeToolCall(ctx, call);
+      const toolResult = await this.executeToolCall(ctx, call, {
+        handoffDepth: input.handoffDepth ?? 0,
+        readOnly: input.readOnly ?? false,
+      });
       toolResults.push(toolResult);
       if (toolResult.item) createdItems.push(toolResult.item);
       if (toolResult.memory) createdMemories.push(toolResult.memory);
@@ -367,8 +425,74 @@ export class BotRunner {
     ].join('\n');
   }
 
-  private executeToolCall(ctx: AccessContext, call: BotToolCall): ExecutedToolResult {
+  private async executeToolCall(
+    ctx: AccessContext,
+    call: BotToolCall,
+    runtime: { handoffDepth: number; readOnly: boolean }
+  ): Promise<ExecutedToolResult> {
     const args = call.arguments ?? {};
+
+    if (runtime.readOnly && call.name !== 'search_memory') {
+      return {
+        toolCallId: call.id,
+        toolName: call.name,
+        riskTier: 1,
+        outcome: 'denied',
+        summary: `Blocked tool "${call.name}" in strictly read-only mode.`,
+      };
+    }
+
+    // Inter-bot handoff with ACL propagation (`on_behalf_of` + hop depth)
+    if (call.name === 'handoff_to_bot') {
+      const toBotId = String(args.toBotId ?? '').trim();
+      const subject = String(args.subject ?? `Handoff from ${ctx.bot.id}`).trim();
+      const body = String(args.body ?? subject).trim();
+      const targetSpace = (
+        typeof args.spaceId === 'string' && args.spaceId.trim()
+          ? args.spaceId.trim()
+          : ctx.activeSpace
+      ) as SpaceId;
+      const itemId = typeof args.itemId === 'string' && args.itemId.trim() ? args.itemId.trim() : undefined;
+
+      if (!this.orchestrator) {
+        return {
+          toolCallId: call.id,
+          toolName: call.name,
+          riskTier: 1,
+          outcome: 'denied',
+          summary: 'Inter-bot orchestrator is not attached.',
+        };
+      }
+
+      try {
+        const res = await this.orchestrator.send({
+          fromBotId: ctx.bot.id,
+          toBotId,
+          onBehalfOfMemberId: ctx.member.id,
+          spaceId: targetSpace,
+          kind: 'handoff',
+          subject,
+          body,
+          itemId,
+          depth: runtime.handoffDepth + 1,
+        });
+        return {
+          toolCallId: call.id,
+          toolName: call.name,
+          riskTier: 1,
+          outcome: 'executed',
+          summary: `Handed off to ${toBotId} (depth=${res.message.depth}, space=${targetSpace}): ${res.botReply.content}`,
+        };
+      } catch (err) {
+        return {
+          toolCallId: call.id,
+          toolName: call.name,
+          riskTier: 2,
+          outcome: 'denied',
+          summary: `Handoff to ${toBotId} denied: ${err instanceof Error ? err.message : 'Access denied'}`,
+        };
+      }
+    }
 
     // Tier 0: search_memory
     if (call.name === 'search_memory') {
@@ -439,7 +563,7 @@ export class BotRunner {
       const tags = Array.isArray(args.tags) ? args.tags.map(String) : [];
 
       if (decision.requiresApproval) {
-        return this.createApprovalCardForTool(ctx, call, {
+        return await this.createApprovalCardForTool(ctx, call, {
           title: `Approve Memory Note: ${title}`,
           question: `Save note "${title}" to ${ctx.activeSpace}?`,
           details: content,
@@ -520,7 +644,7 @@ export class BotRunner {
           : 'normal';
 
       if (decision.requiresApproval) {
-        return this.createApprovalCardForTool(ctx, call, {
+        return await this.createApprovalCardForTool(ctx, call, {
           title: `Approve New Item: ${title}`,
           question: `Create household item "${title}" in ${ctx.activeSpace}?`,
           details: summary,
@@ -625,7 +749,7 @@ export class BotRunner {
       decision.approvalTarget ??
       'parents:either';
 
-    return this.createApprovalCardForTool(ctx, call, {
+    return await this.createApprovalCardForTool(ctx, call, {
       title: String(args.title ?? `Approval required: ${call.name}`).trim(),
       question: String(
         args.question ?? `Approve Tier ${requestedTier} action "${call.name}"?`
@@ -637,7 +761,7 @@ export class BotRunner {
     });
   }
 
-  private createApprovalCardForTool(
+  private async createApprovalCardForTool(
     ctx: AccessContext,
     call: BotToolCall,
     spec: {
@@ -648,7 +772,7 @@ export class BotRunner {
       target: NeedsYouTarget;
       options?: NeedsYouOption[];
     }
-  ): ExecutedToolResult {
+  ): Promise<ExecutedToolResult> {
     const ask: NeedsYouAsk = {
       id: `ask_${crypto.randomUUID().slice(0, 8)}`,
       question: spec.question,
@@ -672,6 +796,17 @@ export class BotRunner {
       spaceId: item.spaceId,
       payload: { item, ask, auditId: auditEntry.id },
     });
+
+    if (this.eventBus) {
+      await this.eventBus.emit('item.needs_you_created', {
+        itemId: item.id,
+        spaceId: item.spaceId,
+        botId: ctx.bot.id,
+        title: item.title,
+        riskTier: spec.riskTier,
+        target: ask.target,
+      });
+    }
 
     return {
       toolCallId: call.id,

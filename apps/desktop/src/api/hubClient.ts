@@ -1,12 +1,21 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
+  Automation,
+  AutomationCreateInput,
+  AutomationRun,
+  AutomationUpdateInput,
   BotManifest,
   BotWorkspace,
   ChatMessage,
   ConfigurableProviderName,
+  ConnectorConfigInput,
+  ConnectorId,
+  ConnectorInvocationResult,
   FamilyMember,
   HouseholdItem,
+  InterBotMessageRecord,
   LlmProviderName,
+  MaskedConnectorStatus,
   MaskedProviderStatus,
   MemoryEntry,
   NetworkSettings,
@@ -15,8 +24,11 @@ import type {
   RealtimeEvent,
   Space,
   SpaceId,
+  Suggestion,
+  SuggestionStatus,
   UndoableActionRef,
   UsageSummaryResponse,
+  VaultDocument,
 } from '@family-os/shared';
 
 export interface TauriHubStatus {
@@ -154,7 +166,7 @@ async function hubFetch<T>(
   hubUrl: string,
   path: string,
   options: {
-    method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
+    method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
     memberId?: string;
     botId?: string;
     spaceId?: SpaceId;
@@ -462,6 +474,322 @@ export class HubClient {
       }
     );
     return res.device;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Phase 3: Automations & Read-Only Look-Around Suggestions
+  // ---------------------------------------------------------------------------
+
+  async listAutomations(memberId: string, spaceId?: SpaceId): Promise<Automation[]> {
+    const qs = spaceId ? `?spaceId=${encodeURIComponent(spaceId)}` : '';
+    const res = await hubFetch<{ automations: Automation[] }>(
+      this.hubUrl,
+      `/api/automations${qs}`,
+      { memberId }
+    );
+    return res.automations;
+  }
+
+  async createAutomation(
+    memberId: string,
+    input: AutomationCreateInput
+  ): Promise<Automation> {
+    const res = await hubFetch<{ automation: Automation }>(this.hubUrl, '/api/automations', {
+      method: 'POST',
+      memberId,
+      spaceId: input.spaceId,
+      body: input,
+    });
+    return res.automation;
+  }
+
+  async updateAutomation(
+    memberId: string,
+    id: string,
+    patch: AutomationUpdateInput
+  ): Promise<Automation> {
+    const res = await hubFetch<{ automation: Automation }>(
+      this.hubUrl,
+      `/api/automations/${id}`,
+      {
+        method: 'PATCH',
+        memberId,
+        body: patch,
+      }
+    );
+    return res.automation;
+  }
+
+  async deleteAutomation(memberId: string, id: string): Promise<boolean> {
+    const res = await hubFetch<{ deleted: boolean }>(this.hubUrl, `/api/automations/${id}`, {
+      method: 'DELETE',
+      memberId,
+    });
+    return res.deleted;
+  }
+
+  async triggerAutomation(memberId: string, id: string): Promise<AutomationRun> {
+    const res = await hubFetch<{ run: AutomationRun }>(
+      this.hubUrl,
+      `/api/automations/${id}/trigger`,
+      {
+        method: 'POST',
+        memberId,
+      }
+    );
+    return res.run;
+  }
+
+  async listAutomationRuns(memberId: string, automationId?: string): Promise<AutomationRun[]> {
+    const qs = automationId ? `?automationId=${encodeURIComponent(automationId)}` : '';
+    const res = await hubFetch<{ runs: AutomationRun[] }>(
+      this.hubUrl,
+      `/api/automations/runs${qs}`,
+      { memberId }
+    );
+    return res.runs;
+  }
+
+  async listSuggestions(
+    memberId: string,
+    spaceId?: SpaceId,
+    status?: SuggestionStatus
+  ): Promise<Suggestion[]> {
+    const params = new URLSearchParams();
+    if (spaceId) params.set('spaceId', spaceId);
+    if (status) params.set('status', status);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const res = await hubFetch<{ suggestions: Suggestion[] }>(
+      this.hubUrl,
+      `/api/suggestions${qs}`,
+      { memberId }
+    );
+    return res.suggestions;
+  }
+
+  async runLookAround(
+    memberId: string,
+    spaceId?: SpaceId
+  ): Promise<{ suggestions: Suggestion[]; created: number; readOnlyMode: boolean }> {
+    return hubFetch(this.hubUrl, '/api/suggestions/look-around', {
+      method: 'POST',
+      memberId,
+      body: spaceId ? { spaceId } : {},
+    });
+  }
+
+  async promoteSuggestion(
+    memberId: string,
+    suggestionId: string
+  ): Promise<{ suggestion: Suggestion; item: HouseholdItem }> {
+    return hubFetch(this.hubUrl, `/api/suggestions/${suggestionId}/promote`, {
+      method: 'POST',
+      memberId,
+    });
+  }
+
+  async dismissSuggestion(memberId: string, suggestionId: string): Promise<Suggestion> {
+    const res = await hubFetch<{ suggestion: Suggestion }>(
+      this.hubUrl,
+      `/api/suggestions/${suggestionId}/dismiss`,
+      {
+        method: 'POST',
+        memberId,
+      }
+    );
+    return res.suggestion;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Phase 3: Encrypted Space-Scoped File Vault & FTS5 Search
+  // ---------------------------------------------------------------------------
+
+  async listVaultDocuments(
+    memberId: string,
+    options?: { spaceId?: SpaceId; query?: string }
+  ): Promise<VaultDocument[]> {
+    const params = new URLSearchParams();
+    if (options?.spaceId) params.set('spaceId', options.spaceId);
+    if (options?.query?.trim()) params.set('q', options.query.trim());
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const res = await hubFetch<{ documents: VaultDocument[] }>(
+      this.hubUrl,
+      `/api/vault/documents${qs}`,
+      { memberId }
+    );
+    return res.documents;
+  }
+
+  async uploadVaultDocument(
+    memberId: string,
+    input: {
+      filename: string;
+      mimeType: string;
+      spaceId: SpaceId;
+      contentBase64: string;
+      tags?: string[];
+      metadata?: Record<string, unknown>;
+    }
+  ): Promise<VaultDocument> {
+    const res = await hubFetch<{ document: VaultDocument }>(
+      this.hubUrl,
+      '/api/vault/documents',
+      {
+        method: 'POST',
+        memberId,
+        spaceId: input.spaceId,
+        body: input,
+      }
+    );
+    return res.document;
+  }
+
+  async downloadVaultDocument(
+    memberId: string,
+    docId: string,
+    fallbackFilename: string
+  ): Promise<{ blob: Blob; filename: string }> {
+    await this.ensureEndpoint();
+    const headers: Record<string, string> = {};
+    const token = getStoredDeviceToken();
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    } else {
+      headers['x-member-id'] = memberId;
+    }
+
+    const res = await fetch(`${this.hubUrl}/api/vault/documents/${docId}/download`, {
+      method: 'GET',
+      headers,
+    });
+    if (!res.ok) {
+      const errJson = (await res.json().catch(() => ({}))) as { message?: string };
+      throw new Error(errJson.message ?? `Download failed (HTTP ${res.status})`);
+    }
+    const blob = await res.blob();
+    return { blob, filename: fallbackFilename };
+  }
+
+  async deleteVaultDocument(memberId: string, docId: string): Promise<boolean> {
+    const res = await hubFetch<{ deleted: boolean }>(
+      this.hubUrl,
+      `/api/vault/documents/${docId}`,
+      {
+        method: 'DELETE',
+        memberId,
+      }
+    );
+    return res.deleted;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Phase 3: Token-Isolated MCP Connectors & Inter-Bot Orchestration
+  // ---------------------------------------------------------------------------
+
+  async listConnectors(memberId: string): Promise<MaskedConnectorStatus[]> {
+    const res = await hubFetch<{ connectors: MaskedConnectorStatus[] }>(
+      this.hubUrl,
+      '/api/connectors',
+      { memberId }
+    );
+    return res.connectors;
+  }
+
+  async saveConnector(
+    memberId: string,
+    input: ConnectorConfigInput
+  ): Promise<MaskedConnectorStatus> {
+    const res = await hubFetch<{ connector: MaskedConnectorStatus }>(
+      this.hubUrl,
+      `/api/connectors/${input.connectorId}`,
+      {
+        method: 'PUT',
+        memberId,
+        body: input,
+      }
+    );
+    return res.connector;
+  }
+
+  async deleteConnector(
+    memberId: string,
+    connectorId: ConnectorId
+  ): Promise<MaskedConnectorStatus[]> {
+    const res = await hubFetch<{ connectors: MaskedConnectorStatus[] }>(
+      this.hubUrl,
+      `/api/connectors/${connectorId}`,
+      {
+        method: 'DELETE',
+        memberId,
+      }
+    );
+    return res.connectors;
+  }
+
+  async invokeConnectorTool(
+    memberId: string,
+    botId: string,
+    spaceId: SpaceId,
+    connectorId: ConnectorId,
+    toolName: string,
+    args: Record<string, unknown> = {},
+    verifiedWithPin = false
+  ): Promise<ConnectorInvocationResult> {
+    await this.ensureEndpoint();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'x-bot-id': botId,
+      'x-space-id': spaceId,
+    };
+    const token = getStoredDeviceToken();
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    } else {
+      headers['x-member-id'] = memberId;
+    }
+
+    const res = await fetch(`${this.hubUrl}/api/connectors/${connectorId}/invoke`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ toolName, args, verifiedWithPin }),
+    });
+    const data = (await res.json()) as ConnectorInvocationResult & { message?: string };
+    if (res.status >= 400 && !data.outcome) {
+      throw new Error(data.message ?? `Connector error (${res.status})`);
+    }
+    return data;
+  }
+
+  async listOrchestrationMessages(
+    memberId: string,
+    spaceId?: SpaceId
+  ): Promise<InterBotMessageRecord[]> {
+    const qs = spaceId ? `?spaceId=${encodeURIComponent(spaceId)}` : '';
+    const res = await hubFetch<{ messages: InterBotMessageRecord[] }>(
+      this.hubUrl,
+      `/api/orchestration/messages${qs}`,
+      { memberId }
+    );
+    return res.messages;
+  }
+
+  async sendOrchestrationMessage(
+    memberId: string,
+    input: {
+      fromBotId: string;
+      toBotId: string;
+      spaceId: SpaceId;
+      subject: string;
+      body: string;
+      itemId?: string;
+    }
+  ): Promise<{ message: InterBotMessageRecord; botReply: ChatMessage }> {
+    return hubFetch(this.hubUrl, '/api/orchestration/messages', {
+      method: 'POST',
+      memberId,
+      spaceId: input.spaceId,
+      body: input,
+    });
   }
 
   // ---------------------------------------------------------------------------

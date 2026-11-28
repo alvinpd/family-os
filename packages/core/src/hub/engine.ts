@@ -16,6 +16,13 @@ import { BotRunner, type BotChatResult } from '../bots/bot-runner.js';
 import { LlmRouter } from '../llm/llm-router.js';
 import { SecretStore } from '../secrets/secret-store.js';
 import { PairingManager } from '../pairing/pairing-manager.js';
+import { HubEventBus } from '../automations/event-bus.js';
+import { AutomationEngine } from '../automations/automation-engine.js';
+import { LookAroundRunner } from '../automations/look-around.js';
+import { EncryptedVault } from '../vault/encrypted-vault.js';
+import { LocalFolderWatcher } from '../vault/folder-watcher.js';
+import { ConnectorGateway } from '../connectors/connector-gateway.js';
+import { InterBotOrchestrator } from '../orchestration/inter-bot-orchestrator.js';
 import { HubServer } from './server.js';
 
 export interface FamilyOsHubOptions {
@@ -28,6 +35,7 @@ export interface FamilyOsHubOptions {
   seedDemo?: boolean;
   masterKey?: string | Buffer;
   fetchImpl?: typeof fetch;
+  automationTickIntervalMs?: number;
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -53,10 +61,20 @@ export class FamilyOsHub {
   public readonly llmRouter: LlmRouter;
   public readonly pairingManager: PairingManager;
   public readonly botRunner: BotRunner;
+  public readonly eventBus: HubEventBus;
+  public readonly vault: EncryptedVault;
+  public readonly folderWatcher: LocalFolderWatcher;
+  public readonly connectorGateway: ConnectorGateway;
+  public readonly orchestrator: InterBotOrchestrator;
+  public readonly automationEngine: AutomationEngine;
+  public readonly lookAroundRunner: LookAroundRunner;
   public readonly server: HubServer;
+  private readonly automationTickIntervalMs: number;
+  private tickTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: FamilyOsHubOptions = {}) {
     this.dataDir = options.dataDir ?? path.join(os.homedir(), '.family-os');
+    this.automationTickIntervalMs = options.automationTickIntervalMs ?? 15_000;
     const dbPath = options.dbPath ?? path.join(this.dataDir, 'household.db');
 
     this.db = new HouseholdDatabase(dbPath);
@@ -94,13 +112,67 @@ export class FamilyOsHub {
       }
     );
 
+    this.eventBus = new HubEventBus();
+    this.vault = new EncryptedVault(
+      this.db,
+      this.repository,
+      this.secretStore,
+      this.dataDir,
+      this.eventBus,
+      this.server
+    );
+    this.folderWatcher = new LocalFolderWatcher(this.vault, this.repository);
+    this.connectorGateway = new ConnectorGateway(
+      this.secretStore,
+      this.repository,
+      this.folderWatcher,
+      this.eventBus,
+      this.server,
+      { fetchImpl: options.fetchImpl }
+    );
     this.botRunner = new BotRunner(
       this.repository,
       this.botLoader,
       this.llmRouter,
       this.server
     );
+    this.orchestrator = new InterBotOrchestrator(
+      this.db,
+      this.repository,
+      this.botLoader,
+      this.botRunner,
+      this.server
+    );
+    this.botRunner.attachOrchestrator(this.orchestrator);
+    this.botRunner.attachEventBus(this.eventBus);
+
+    this.automationEngine = new AutomationEngine(
+      this.db,
+      this.repository,
+      this.botLoader,
+      this.botRunner,
+      this.eventBus,
+      this.server
+    );
+    this.lookAroundRunner = new LookAroundRunner(
+      this.db,
+      this.repository,
+      this.botLoader,
+      this.vault,
+      this.connectorGateway,
+      this.server
+    );
+
     this.server.attachBotRunner(this.botRunner);
+    this.server.attachPhase3Services({
+      automationEngine: this.automationEngine,
+      lookAroundRunner: this.lookAroundRunner,
+      vault: this.vault,
+      folderWatcher: this.folderWatcher,
+      connectorGateway: this.connectorGateway,
+      orchestrator: this.orchestrator,
+      eventBus: this.eventBus,
+    });
 
     try {
       this.repository.seedDefaults();
@@ -111,16 +183,33 @@ export class FamilyOsHub {
         this.seedDemoDataIfEmpty();
       }
     } catch (err) {
+      this.automationEngine.dispose();
+      this.folderWatcher.stop();
       this.db.close();
       throw err;
     }
   }
 
   async start(): Promise<{ host: string; port: number; url: string; wsUrl: string }> {
-    return this.server.start();
+    const addr = await this.server.start();
+    if (this.automationTickIntervalMs > 0 && !this.tickTimer) {
+      this.tickTimer = setInterval(() => {
+        void this.automationEngine.tick(new Date()).catch(() => {
+          // Ignore transient errors in background cron/deadline tick
+        });
+      }, this.automationTickIntervalMs);
+      this.tickTimer.unref?.();
+    }
+    return addr;
   }
 
   async stop(): Promise<void> {
+    if (this.tickTimer) {
+      clearInterval(this.tickTimer);
+      this.tickTimer = null;
+    }
+    this.automationEngine.dispose();
+    this.folderWatcher.stop();
     await this.server.stop();
     this.db.close();
   }
@@ -268,6 +357,53 @@ export class FamilyOsHub {
       content:
         'Hi Leo & Maya! Ready for homework? Share a problem you are working on and I will guide you with hints—never giving away the final answer.',
     });
+
+    // 7. Starter Phase 3 automations & encrypted vault documents (emits no events during seed)
+    if (this.automationEngine.listAutomations(mom).length === 0) {
+      this.automationEngine.createAutomation(mom, {
+        kind: 'event',
+        botId: 'scheduler',
+        spaceId: 'family:shared',
+        name: 'Vault Upload Schedule Scan',
+        triggerEvent: 'vault.file_uploaded',
+        prompt: 'Inspect the newly uploaded shared file and summarize key family dates.',
+        enabled: true,
+        once: false,
+      });
+      this.automationEngine.createAutomation(mom, {
+        kind: 'cron',
+        botId: 'household-cfo',
+        spaceId: 'family:parents',
+        name: 'Weekly Parents Bill Digest',
+        cronExpr: '0 9 * * 0',
+        prompt: 'Review upcoming bills and renewal dates in family:parents.',
+        enabled: true,
+        once: false,
+      });
+    }
+
+    if (this.vault.listDocuments(mom).length === 0) {
+      this.vault.seedDocumentSync(mom, {
+        filename: 'fall-soccer-schedule.txt',
+        mimeType: 'text/plain',
+        spaceId: 'family:shared',
+        content: Buffer.from(
+          'Leo Fall Soccer Schedule: Practice Wednesdays 4:30 PM at North Field. Bring blue jersey and water.',
+          'utf8'
+        ),
+        tags: ['soccer', 'schedule'],
+      });
+      this.vault.seedDocumentSync(mom, {
+        filename: 'home-warranty-renewal.txt',
+        mimeType: 'text/plain',
+        spaceId: 'family:parents',
+        content: Buffer.from(
+          'Parents-Only Home Warranty Policy #HW-4821. Annual Renewal $540.00. Expiry: 2026-12-20.',
+          'utf8'
+        ),
+        tags: ['warranty', 'renewal'],
+      });
+    }
 
     // Verify all accessible bots load cleanly
     for (const bot of bots.values()) {

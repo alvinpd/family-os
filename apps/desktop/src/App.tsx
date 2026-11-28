@@ -20,10 +20,9 @@ import { BotWorkspacePanel } from './components/BotWorkspacePanel';
 import { ItemsInboxPanel } from './components/ItemsInboxPanel';
 import { SettingsPairingPanel } from './components/SettingsPairingPanel';
 import { MobilePwaView, PairingClaimScreen } from './components/MobilePwaView';
-import {
-  AutomationsPlaceholderPanel,
-  ConnectorsPlaceholderPanel,
-} from './components/PlaceholderPanels';
+import { AutomationsPanel } from './components/AutomationsPanel';
+import { FileVaultPanel } from './components/FileVaultPanel';
+import { ConnectorsHandoffsPanel } from './components/ConnectorsHandoffsPanel';
 
 function readInitialPairCode(): string | null {
   if (typeof window === 'undefined') return null;
@@ -54,6 +53,7 @@ export const App: React.FC = () => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
   const [items, setItems] = useState<HouseholdItem[]>([]);
+  const [openSuggestionsCount, setOpenSuggestionsCount] = useState(0);
   const [undoableActions, setUndoableActions] = useState<UndoableActionRef[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
   const [aclNotice, setAclNotice] = useState<string | null>(null);
@@ -134,10 +134,15 @@ export const App: React.FC = () => {
       )?.manifest.id ?? activeBotId;
 
     try {
-      const nextItems = await hubClient.listItems(activeMemberId, spaceBot, activeSpaceId);
+      const [nextItems, nextSuggestions] = await Promise.all([
+        hubClient.listItems(activeMemberId, spaceBot, activeSpaceId),
+        hubClient.listSuggestions(activeMemberId, activeSpaceId, 'open'),
+      ]);
       setItems(nextItems);
+      setOpenSuggestionsCount(nextSuggestions.length);
     } catch {
       setItems([]);
+      setOpenSuggestionsCount(0);
     }
 
     if (!botEntry || !botEntry.accessible) {
@@ -210,9 +215,15 @@ export const App: React.FC = () => {
             }
             return next;
           });
-        } else if (event.type === 'item.updated' || event.type === 'item.needs_you') {
-          void loadSpaceData();
-        } else if (event.type === 'memory.changed') {
+        } else if (
+          event.type === 'item.updated' ||
+          event.type === 'item.needs_you' ||
+          event.type === 'memory.changed' ||
+          event.type === 'suggestion.updated' ||
+          event.type === 'automation.triggered' ||
+          event.type === 'vault.updated' ||
+          event.type === 'orchestration.message'
+        ) {
           void loadSpaceData();
         }
       },
@@ -424,6 +435,7 @@ export const App: React.FC = () => {
           activeBotId={activeBotId}
           activeSection={activeSection}
           needsYouCount={needsYouCount}
+          openSuggestionsCount={openSuggestionsCount}
           onSelectSpace={handleSelectSpace}
           onSelectBot={handleSelectBot}
           onSelectSection={setActiveSection}
@@ -454,15 +466,40 @@ export const App: React.FC = () => {
             />
           )}
 
+          {activeSection === 'vault' && (
+            <FileVaultPanel
+              member={activeMember}
+              permittedSpaces={permittedSpaces}
+              activeSpaceId={bootstrap.activeSpaceId}
+            />
+          )}
+
+          {activeSection === 'connectors' && (
+            <ConnectorsHandoffsPanel
+              member={activeMember}
+              activeSpaceId={bootstrap.activeSpaceId}
+              bots={bootstrap.bots}
+              items={items}
+              onRefreshItems={loadSpaceData}
+            />
+          )}
+
+          {activeSection === 'automations' && (
+            <AutomationsPanel
+              member={activeMember}
+              activeSpaceId={bootstrap.activeSpaceId}
+              bots={bootstrap.bots}
+              onRefreshItems={loadSpaceData}
+              onSuggestionsChanged={setOpenSuggestionsCount}
+            />
+          )}
+
           {activeSection === 'settings' && (
             <SettingsPairingPanel
               activeMember={activeMember}
               members={bootstrap.members}
             />
           )}
-
-          {activeSection === 'connectors' && <ConnectorsPlaceholderPanel />}
-          {activeSection === 'automations' && <AutomationsPlaceholderPanel />}
         </main>
       </div>
     </div>

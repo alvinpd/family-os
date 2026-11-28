@@ -1,19 +1,25 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
+  ArrowUpRight,
   Bot,
   Brain,
   CheckCircle2,
   CheckSquare,
+  Download,
+  Eye,
+  FileLock2,
   Fingerprint,
   Lock,
   LogOut,
   Monitor,
   QrCode,
   RotateCcw,
+  Search,
   Send,
   ShieldCheck,
   Wifi,
+  X,
 } from 'lucide-react';
 import type {
   BotWorkspace,
@@ -23,11 +29,13 @@ import type {
   MemoryEntry,
   Space,
   SpaceId,
+  Suggestion,
   UndoableActionRef,
+  VaultDocument,
 } from '@family-os/shared';
-import type { BotRosterEntry } from '../api/hubClient';
+import { hubClient, type BotRosterEntry } from '../api/hubClient';
 
-export type MobileTab = 'inbox' | 'chat' | 'spaces';
+export type MobileTab = 'inbox' | 'chat' | 'spaces' | 'vault';
 
 interface MobilePwaViewProps {
   member: FamilyMember & { effectivePermittedSpaces: SpaceId[] };
@@ -85,6 +93,31 @@ export const MobilePwaView: React.FC<MobilePwaViewProps> = ({
   const [memTitle, setMemTitle] = useState('');
   const [memContent, setMemContent] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
+  const [vaultQuery, setVaultQuery] = useState('');
+  const [vaultDocs, setVaultDocs] = useState<VaultDocument[]>([]);
+  const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
+
+  const loadMobilePhase3 = useCallback(async () => {
+    try {
+      const [docs, suggs] = await Promise.all([
+        hubClient.listVaultDocuments(member.id, {
+          spaceId: activeSpaceId,
+          query: vaultQuery,
+        }),
+        hubClient.listSuggestions(member.id, activeSpaceId, 'open'),
+      ]);
+      setVaultDocs(docs);
+      setSuggestions(suggs);
+    } catch {
+      // Ignore transient errors in mobile subview
+    }
+  }, [member.id, activeSpaceId, vaultQuery]);
+
+  useEffect(() => {
+    if (tab === 'vault') {
+      void loadMobilePhase3();
+    }
+  }, [tab, loadMobilePhase3]);
 
   const accessibleBots = bots.filter((b) => b.accessible);
   const needsYouCount = items.filter((it) => it.status === 'needs_you').length;
@@ -458,10 +491,119 @@ export const MobilePwaView: React.FC<MobilePwaViewProps> = ({
             )}
           </div>
         )}
+        {/* TAB 4: VAULT & LOOK-AROUND */}
+        {tab === 'vault' && (
+          <div className="flex-1 space-y-3 overflow-y-auto p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-white">
+                Encrypted Vault & Look-Around ({activeSpaceId})
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const res = await hubClient.runLookAround(member.id, activeSpaceId);
+                    setNotice(`Look-Around found ${res.created} idea(s).`);
+                    await loadMobilePhase3();
+                  } catch (err) {
+                    setNotice(err instanceof Error ? err.message : 'Sweep failed.');
+                  }
+                }}
+                className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-medium text-white"
+              >
+                <Eye className="h-3 w-3" />
+                <span>Look-Around</span>
+              </button>
+            </div>
+
+            {suggestions.map((s) => (
+              <div
+                key={s.id}
+                className="rounded-xl border border-amber-500/30 bg-slate-900/70 p-3 text-xs"
+              >
+                <div className="font-semibold text-white">{s.title}</div>
+                <p className="mt-0.5 text-slate-400">{s.summary}</p>
+                {member.role !== 'kiosk' && (
+                  <div className="mt-2 flex gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await hubClient.promoteSuggestion(member.id, s.id);
+                        setNotice(`Promoted "${s.title}".`);
+                        await loadMobilePhase3();
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] text-white"
+                    >
+                      <ArrowUpRight className="h-3 w-3" />
+                      <span>Promote</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await hubClient.dismissSuggestion(member.id, s.id);
+                        await loadMobilePhase3();
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1 text-[11px] text-slate-300"
+                    >
+                      <X className="h-3 w-3" />
+                      <span>Dismiss</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+
+            <div className="flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-900 px-3 py-2">
+              <Search className="h-3.5 w-3.5 text-slate-400" />
+              <input
+                type="text"
+                value={vaultQuery}
+                onChange={(e) => setVaultQuery(e.target.value)}
+                placeholder={`FTS5 search in ${activeSpaceId}…`}
+                className="flex-1 bg-transparent text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
+              />
+            </div>
+
+            {vaultDocs.map((doc) => (
+              <div
+                key={doc.id}
+                className="flex items-start justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900/70 p-3 text-xs"
+              >
+                <div className="min-w-0">
+                  <div className="truncate font-semibold text-white">{doc.filename}</div>
+                  <p className="mt-0.5 line-clamp-2 text-[11px] text-slate-400">
+                    {doc.snippet ?? doc.extractedText}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const { blob, filename } = await hubClient.downloadVaultDocument(
+                      member.id,
+                      doc.id,
+                      doc.filename
+                    );
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = filename;
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    URL.revokeObjectURL(url);
+                  }}
+                  className="shrink-0 rounded-lg bg-slate-800 p-1.5 text-slate-200"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </main>
 
       {/* Bottom Tab Navigation */}
-      <nav className="grid shrink-0 grid-cols-3 border-t border-slate-800 bg-slate-900/95 pb-safe">
+      <nav className="grid shrink-0 grid-cols-4 border-t border-slate-800 bg-slate-900/95 pb-safe">
         <button
           type="button"
           onClick={() => setTab('inbox')}
@@ -500,6 +642,17 @@ export const MobilePwaView: React.FC<MobilePwaViewProps> = ({
         >
           <Brain className="h-4 w-4" />
           <span>Spaces</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setTab('vault')}
+          className={`flex flex-col items-center gap-1 py-2.5 text-[11px] font-medium ${
+            tab === 'vault' ? 'text-indigo-400' : 'text-slate-400'
+          }`}
+        >
+          <FileLock2 className="h-4 w-4" />
+          <span>Vault</span>
         </button>
       </nav>
     </div>

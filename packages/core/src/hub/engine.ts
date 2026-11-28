@@ -23,6 +23,10 @@ import { EncryptedVault } from '../vault/encrypted-vault.js';
 import { LocalFolderWatcher } from '../vault/folder-watcher.js';
 import { ConnectorGateway } from '../connectors/connector-gateway.js';
 import { InterBotOrchestrator } from '../orchestration/inter-bot-orchestrator.js';
+import { PinAuthManager } from '../security/pin-auth-manager.js';
+import { SupervisionManager } from '../security/supervision-manager.js';
+import { KioskManager } from '../kiosk/kiosk-manager.js';
+import { BackupManager } from '../backup/backup-manager.js';
 import { HubServer } from './server.js';
 
 export interface FamilyOsHubOptions {
@@ -36,6 +40,7 @@ export interface FamilyOsHubOptions {
   masterKey?: string | Buffer;
   fetchImpl?: typeof fetch;
   automationTickIntervalMs?: number;
+  clock?: () => Date;
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -68,6 +73,10 @@ export class FamilyOsHub {
   public readonly orchestrator: InterBotOrchestrator;
   public readonly automationEngine: AutomationEngine;
   public readonly lookAroundRunner: LookAroundRunner;
+  public readonly pinAuthManager: PinAuthManager;
+  public readonly supervisionManager: SupervisionManager;
+  public readonly kioskManager: KioskManager;
+  public readonly backupManager: BackupManager;
   public readonly server: HubServer;
   private readonly automationTickIntervalMs: number;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
@@ -130,12 +139,26 @@ export class FamilyOsHub {
       this.server,
       { fetchImpl: options.fetchImpl }
     );
+    this.pinAuthManager = new PinAuthManager(
+      this.db,
+      this.repository,
+      this.secretStore,
+      { clock: options.clock }
+    );
+    this.supervisionManager = new SupervisionManager(
+      this.db,
+      this.repository,
+      { clock: options.clock }
+    );
     this.botRunner = new BotRunner(
       this.repository,
       this.botLoader,
       this.llmRouter,
-      this.server
+      this.server,
+      { clock: options.clock }
     );
+    this.botRunner.attachSupervisionManager(this.supervisionManager);
+
     this.orchestrator = new InterBotOrchestrator(
       this.db,
       this.repository,
@@ -162,6 +185,42 @@ export class FamilyOsHub {
       this.connectorGateway,
       this.server
     );
+    this.kioskManager = new KioskManager(
+      this.db,
+      this.repository,
+      this.pinAuthManager,
+      this.botLoader,
+      this.connectorGateway,
+      this.server,
+      { clock: options.clock }
+    );
+    this.backupManager = new BackupManager(
+      this.db,
+      this.repository,
+      this.secretStore,
+      this.dataDir,
+      {
+        automationEngine: this.automationEngine,
+        eventSink: this.server,
+        clock: options.clock,
+      }
+    );
+    this.automationEngine.attachBackupExecutor(async (actor) => {
+      const res = await this.backupManager.createBackup(actor, {
+        trigger: 'scheduled',
+        now: options.clock?.(),
+      });
+      return {
+        output: `Created encrypted backup ${res.filename} (${res.sizeBytes} bytes, ${res.fileCount} files).`,
+        metadata: {
+          archivePath: res.archivePath,
+          filename: res.filename,
+          sizeBytes: res.sizeBytes,
+          fileCount: res.fileCount,
+          deletedBackups: res.deletedBackups,
+        },
+      };
+    });
 
     this.server.attachBotRunner(this.botRunner);
     this.server.attachPhase3Services({
@@ -172,6 +231,13 @@ export class FamilyOsHub {
       connectorGateway: this.connectorGateway,
       orchestrator: this.orchestrator,
       eventBus: this.eventBus,
+    });
+    this.server.attachPhase4Services({
+      pinAuthManager: this.pinAuthManager,
+      supervisionManager: this.supervisionManager,
+      kioskManager: this.kioskManager,
+      backupManager: this.backupManager,
+      clock: options.clock,
     });
 
     try {
@@ -409,5 +475,7 @@ export class FamilyOsHub {
     for (const bot of bots.values()) {
       canMemberAccessBot(mom, bot);
     }
+
+    this.kioskManager.seedDefaultKioskDataIfEmpty();
   }
 }

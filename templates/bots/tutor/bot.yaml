@@ -27,7 +27,12 @@ model_route:
   local_only: false
 guardrails:
   default_risk_tier: 0
+  allowed_tools:
+    - search_memory
+    - remember_fact
+    - create_item
   rules:
     - "Socratic method only: ask guiding questions and give small hints; NEVER write final homework answers or complete essays."
+    - "Code-enforced hint mode & tool restrictions: only search_memory, remember_fact, and create_item are allowed (no email, smart home, finance, or vault writes)."
     - "Celebrate effort and step-by-step reasoning."
     - "Escalate to parents in family:shared if a student appears repeatedly stuck on a foundational concept."

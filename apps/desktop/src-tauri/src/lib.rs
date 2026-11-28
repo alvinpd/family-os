@@ -233,6 +233,40 @@ fn resolve_static_dir() -> Option<PathBuf> {
         .find(|p| p.join("index.html").exists())
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BiometricAvailability {
+    pub available: bool,
+    pub implemented: bool,
+    pub platform: String,
+    pub provider: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BiometricAuthResult {
+    pub verified: bool,
+    pub implemented: bool,
+    pub provider: String,
+    pub message: String,
+}
+
+fn detect_biometric_platform() -> (&'static str, &'static str) {
+    #[cfg(target_os = "windows")]
+    {
+        ("windows", "Windows Hello")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        ("macos", "Touch ID")
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        ("other", "OS Biometrics")
+    }
+}
+
 #[tauri::command]
 fn get_hub_status(state: State<'_, HubProcessState>) -> HubStatus {
     state.status()
@@ -252,6 +286,31 @@ fn stop_managed_hub(state: State<'_, HubProcessState>) -> HubStatus {
 #[tauri::command]
 fn set_hub_lan_mode(state: State<'_, HubProcessState>, enabled: bool) -> HubStatus {
     state.set_lan_mode(enabled)
+}
+
+#[tauri::command]
+fn get_biometric_availability() -> BiometricAvailability {
+    let (platform, provider) = detect_biometric_platform();
+    BiometricAvailability {
+        available: false,
+        implemented: false,
+        platform: platform.to_string(),
+        provider: provider.to_string(),
+        reason: "OS biometric verification hook is stubbed for a future release; use PIN verification.".to_string(),
+    }
+}
+
+#[tauri::command]
+fn request_biometric_verification(reason: String) -> BiometricAuthResult {
+    let (_, provider) = detect_biometric_platform();
+    BiometricAuthResult {
+        verified: false,
+        implemented: false,
+        provider: provider.to_string(),
+        message: format!(
+            "{provider} is not enabled in this build (requested for: {reason}). Fall back to PIN step-up."
+        ),
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -319,7 +378,9 @@ pub fn run() {
             get_hub_status,
             ensure_hub_running,
             stop_managed_hub,
-            set_hub_lan_mode
+            set_hub_lan_mode,
+            get_biometric_availability,
+            request_biometric_verification
         ])
         .run(tauri::generate_context!())
         .expect("error while running Family OS Tauri desktop app");
@@ -361,5 +422,18 @@ mod tests {
         let local = state.set_lan_mode(false);
         assert_eq!(local.mode, "local-only");
         assert_eq!(local.host, "127.0.0.1");
+    }
+
+    #[test]
+    fn biometric_stub_reports_unimplemented_cleanly() {
+        let avail = get_biometric_availability();
+        assert!(!avail.available);
+        assert!(!avail.implemented);
+        assert!(!avail.provider.is_empty());
+
+        let auth = request_biometric_verification("Tier 3 lock unlock".to_string());
+        assert!(!auth.verified);
+        assert!(!auth.implemented);
+        assert!(auth.message.contains("Tier 3 lock unlock"));
     }
 }

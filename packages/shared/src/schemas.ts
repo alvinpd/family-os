@@ -99,6 +99,7 @@ export type ModelRoute = z.infer<typeof ModelRouteSchema>;
 export const BotGuardrailsSchema = z.object({
   default_risk_tier: ActionRiskTierSchema.default(0),
   rules: z.array(z.string()).default([]),
+  allowed_tools: z.array(z.string().min(1)).optional(),
 });
 export type BotGuardrails = z.infer<typeof BotGuardrailsSchema>;
 
@@ -434,6 +435,9 @@ export const RealtimeEventTypeSchema = z.enum([
   'suggestion.updated',
   'vault.updated',
   'orchestration.message',
+  'security.locked',
+  'chore.updated',
+  'backup.completed',
 ]);
 export type RealtimeEventType = z.infer<typeof RealtimeEventTypeSchema>;
 
@@ -644,3 +648,229 @@ export const InterBotMessageRecordSchema = z.object({
   createdAt: z.string().datetime(),
 });
 export type InterBotMessageRecord = z.infer<typeof InterBotMessageRecordSchema>;
+
+// ============================================================================
+// Phase 4: Host Security (PINs & Sessions), Kid Supervision, Kiosk & Encrypted Backup
+// ============================================================================
+
+export const PinSchema = z
+  .string()
+  .regex(/^\d{4,8}$/, 'PIN must be 4 to 8 digits');
+export type PinValue = z.infer<typeof PinSchema>;
+
+export const HostSecuritySettingsSchema = z.object({
+  idleTimeoutMs: z.number().int().min(50).default(300_000),
+  tier3FreshPinWindowMs: z.number().int().min(50).default(60_000),
+  maxFailedAttempts: z.number().int().min(1).max(20).default(5),
+  lockoutBaseMs: z.number().int().min(50).default(300_000),
+});
+export type HostSecuritySettings = z.infer<typeof HostSecuritySettingsSchema>;
+
+export const MemberPinStatusSchema = z.object({
+  memberId: z.string().min(1),
+  hasPin: z.boolean(),
+  requiresPin: z.boolean(),
+  failedAttempts: z.number().int().nonnegative(),
+  lockedUntil: z.string().datetime().nullable(),
+  updatedAt: z.string().datetime().nullable(),
+});
+export type MemberPinStatus = z.infer<typeof MemberPinStatusSchema>;
+
+export const HostSessionStatusSchema = z.object({
+  sessionId: z.string().nullable(),
+  memberId: z.string().min(1),
+  role: RoleSchema,
+  locked: z.boolean(),
+  effectiveClearance: z.array(SpaceIdSchema),
+  unlockedAt: z.string().datetime().nullable(),
+  lastActivityAt: z.string().datetime().nullable(),
+  expiresAt: z.string().datetime().nullable(),
+  pinVerifiedAt: z.string().datetime().nullable(),
+  freshPinExpiresAt: z.string().datetime().nullable(),
+  idleTimeoutMs: z.number().int().positive(),
+  tier3FreshPinWindowMs: z.number().int().positive(),
+  reason: z.string().optional(),
+});
+export type HostSessionStatus = z.infer<typeof HostSessionStatusSchema>;
+
+export const QuietHoursSchema = z.object({
+  enabled: z.boolean().default(false),
+  startTime: z
+    .string()
+    .regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Expected HH:MM 24-hour time')
+    .default('21:00'),
+  endTime: z
+    .string()
+    .regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Expected HH:MM 24-hour time')
+    .default('07:00'),
+});
+export type QuietHours = z.infer<typeof QuietHoursSchema>;
+
+export const ChildLimitsSchema = z.object({
+  memberId: z.string().min(1),
+  allowedBots: z.array(z.string().min(1)).nullable().default(null),
+  quietHours: QuietHoursSchema.default({
+    enabled: false,
+    startTime: '21:00',
+    endTime: '07:00',
+  }),
+  dailyMessageCap: z.number().int().min(1).max(1000).nullable().default(null),
+  tutorHintMode: z.boolean().default(true),
+  updatedByMemberId: z.string().nullable().optional(),
+  updatedAt: z.string().datetime().nullable().optional(),
+});
+export type ChildLimits = z.infer<typeof ChildLimitsSchema>;
+
+export const ChildLimitsUpdateInputSchema = z.object({
+  allowedBots: z.array(z.string().min(1)).nullable().optional(),
+  quietHours: QuietHoursSchema.optional(),
+  dailyMessageCap: z.number().int().min(1).max(1000).nullable().optional(),
+  tutorHintMode: z.boolean().optional(),
+});
+export type ChildLimitsUpdateInput = z.infer<typeof ChildLimitsUpdateInputSchema>;
+
+export const StudySessionSummarySchema = z.object({
+  startedAt: z.string().datetime(),
+  endedAt: z.string().datetime(),
+  durationMinutes: z.number().nonnegative(),
+  messageCount: z.number().int().nonnegative(),
+  topics: z.array(z.string()),
+});
+export type StudySessionSummary = z.infer<typeof StudySessionSummarySchema>;
+
+export const StudentStudySummarySchema = z.object({
+  memberId: z.string().min(1),
+  displayName: z.string().min(1),
+  role: RoleSchema,
+  sessionCount: z.number().int().nonnegative(),
+  totalMinutes: z.number().nonnegative(),
+  messageCount: z.number().int().nonnegative(),
+  topics: z.array(z.string()),
+  hintInterventions: z.number().int().nonnegative(),
+  sessions: z.array(StudySessionSummarySchema),
+});
+export type StudentStudySummary = z.infer<typeof StudentStudySummarySchema>;
+
+export const WeeklyStudySummarySchema = z.object({
+  windowDays: z.number().int().positive(),
+  fromIso: z.string().datetime(),
+  toIso: z.string().datetime(),
+  totalSessions: z.number().int().nonnegative(),
+  totalMinutes: z.number().nonnegative(),
+  students: z.array(StudentStudySummarySchema),
+});
+export type WeeklyStudySummary = z.infer<typeof WeeklyStudySummarySchema>;
+
+export const ChoreSchema = z.object({
+  id: z.string().min(1),
+  spaceId: SpaceIdSchema,
+  title: z.string().min(1),
+  assignedMemberId: z.string().min(1),
+  completed: z.boolean(),
+  completedAt: z.string().datetime().nullable(),
+  completedByMemberId: z.string().nullable(),
+  dueDate: z.string().nullable(),
+  points: z.number().int().nonnegative(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type Chore = z.infer<typeof ChoreSchema>;
+
+export const KioskElevationStatusSchema = z.object({
+  active: z.boolean(),
+  sessionId: z.string().nullable(),
+  parentMemberId: z.string().nullable(),
+  parentDisplayName: z.string().nullable(),
+  elevatedAt: z.string().datetime().nullable(),
+  expiresAt: z.string().datetime().nullable(),
+  remainingMs: z.number().int().nonnegative(),
+  clearance: z.array(SpaceIdSchema),
+  reason: z.string().optional(),
+});
+export type KioskElevationStatus = z.infer<typeof KioskElevationStatusSchema>;
+
+export const KioskDashboardSchema = z.object({
+  clearance: z.array(SpaceIdSchema),
+  generatedAt: z.string().datetime(),
+  todaySchedule: z.array(
+    z.object({
+      id: z.string(),
+      title: z.string(),
+      timeLabel: z.string(),
+      source: z.enum(['calendar', 'item']),
+    })
+  ),
+  dinnerPlan: z.object({
+    title: z.string(),
+    details: z.string(),
+    updatedAt: z.string().datetime().nullable(),
+  }),
+  chores: z.array(ChoreSchema),
+  groceryList: z.array(
+    z.object({
+      id: z.string(),
+      text: z.string(),
+    })
+  ),
+  openNeedsYouCount: z.number().int().nonnegative(),
+  childAvatars: z.array(
+    z.object({
+      id: z.string(),
+      displayName: z.string(),
+      avatarColor: z.string(),
+      role: RoleSchema,
+      pendingChores: z.number().int().nonnegative(),
+      completedChores: z.number().int().nonnegative(),
+    })
+  ),
+  elevation: KioskElevationStatusSchema.nullable(),
+});
+export type KioskDashboard = z.infer<typeof KioskDashboardSchema>;
+
+export const BackupConfigSchema = z.object({
+  targetDir: z.string(),
+  enabled: z.boolean(),
+  cronExpr: z.string().min(1).default('0 2 * * *'),
+  retentionCount: z.number().int().min(1).max(100).default(7),
+  hasStoredPassphrase: z.boolean(),
+  updatedAt: z.string().datetime().nullable(),
+});
+export type BackupConfig = z.infer<typeof BackupConfigSchema>;
+
+export const BackupArchiveInfoSchema = z.object({
+  filename: z.string().min(1),
+  archivePath: z.string().min(1),
+  sizeBytes: z.number().int().nonnegative(),
+  createdAt: z.string().datetime(),
+});
+export type BackupArchiveInfo = z.infer<typeof BackupArchiveInfoSchema>;
+
+export const BackupStatusResponseSchema = z.object({
+  config: BackupConfigSchema,
+  lastBackupAt: z.string().datetime().nullable(),
+  lastBackupSizeBytes: z.number().int().nonnegative().nullable(),
+  lastBackupStatus: z.enum(['never', 'succeeded', 'failed']),
+  lastBackupPath: z.string().nullable(),
+  lastError: z.string().nullable(),
+  archives: z.array(BackupArchiveInfoSchema),
+});
+export type BackupStatusResponse = z.infer<typeof BackupStatusResponseSchema>;
+
+export const BackupRunResultSchema = z.object({
+  archivePath: z.string().min(1),
+  filename: z.string().min(1),
+  sizeBytes: z.number().int().nonnegative(),
+  fileCount: z.number().int().nonnegative(),
+  createdAt: z.string().datetime(),
+  deletedBackups: z.array(z.string()),
+});
+export type BackupRunResult = z.infer<typeof BackupRunResultSchema>;
+
+export const BackupRestoreResultSchema = z.object({
+  restored: z.boolean(),
+  archivePath: z.string().min(1),
+  safetyCopyDir: z.string().min(1),
+  restoredEntries: z.number().int().nonnegative(),
+  restoredAt: z.string().datetime(),
+});
+export type BackupRestoreResult = z.infer<typeof BackupRestoreResultSchema>;

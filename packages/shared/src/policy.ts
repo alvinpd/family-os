@@ -6,6 +6,8 @@ import type {
   InterBotEnvelope,
   NeedsYouAsk,
   NeedsYouTarget,
+  QuietHours,
+  Role,
   SpaceId,
 } from './schemas.js';
 
@@ -458,4 +460,42 @@ export function isNeedsYouAskResolved(
   }
 
   return false;
+}
+
+/**
+ * Determines whether Socratic hint mode must be enforced for the given member role.
+ * - `child`: always forced on in code.
+ * - `teen`: controlled by parent-configurable `configuredHintMode` (default true).
+ * - `parent` / `adult` / `kiosk`: false.
+ */
+export function isTutorHintModeRequired(role: Role, configuredHintMode = true): boolean {
+  if (role === 'child') return true;
+  if (role === 'teen') return Boolean(configuredHintMode);
+  return false;
+}
+
+function parseClockMinutes(hhmm: string): number | null {
+  const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(hhmm.trim());
+  if (!match) return null;
+  const hours = Number.parseInt(match[1]!, 10);
+  const mins = Number.parseInt(match[2]!, 10);
+  return hours * 60 + mins;
+}
+
+/**
+ * Checks whether `now` (in local time) falls inside a quiet hours window.
+ * Handles both same-day windows (e.g. 13:00 -> 15:00) and overnight wraparound (e.g. 21:00 -> 07:00).
+ */
+export function isWithinQuietHours(quietHours: QuietHours, now: Date): boolean {
+  if (!quietHours.enabled) return false;
+  const start = parseClockMinutes(quietHours.startTime);
+  const end = parseClockMinutes(quietHours.endTime);
+  if (start === null || end === null || start === end) {
+    return false;
+  }
+  const current = now.getHours() * 60 + now.getMinutes();
+  if (start < end) {
+    return current >= start && current < end;
+  }
+  return current >= start || current < end;
 }

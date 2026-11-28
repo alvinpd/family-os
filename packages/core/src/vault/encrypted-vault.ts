@@ -177,6 +177,26 @@ export class EncryptedVault {
     spaceId: SpaceId,
     bot?: BotManifest
   ): void {
+    if (bot?.id === 'tutor') {
+      this.repository.recordAudit({
+        actorMemberId: member.id,
+        botId: bot.id,
+        spaceId,
+        action: 'vault:upload',
+        outcome: 'denied',
+        riskTier: 2,
+        reason: 'Study Tutor bot is restricted from performing File Vault writes.',
+      });
+      throw new AccessDeniedError(
+        'Study Tutor bot is restricted from performing File Vault writes.',
+        {
+          actorMemberId: member.id,
+          botId: bot.id,
+          spaceId,
+        }
+      );
+    }
+
     if (member.role === 'kiosk') {
       this.repository.recordAudit({
         actorMemberId: member.id,

@@ -1,8 +1,13 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   BotWorkspace,
   ChatMessage,
+  ChildLimits,
+  Chore,
+  FamilyMember,
   HouseholdItem,
+  KioskDashboard,
+  KioskElevationStatus,
   MemoryEntry,
   RealtimeEvent,
   SpaceId,
@@ -10,8 +15,11 @@ import type {
 } from '@family-os/shared';
 import {
   clearDeviceToken,
+  getHostSessionToken,
   getStoredDeviceToken,
   hubClient,
+  setHostSessionToken,
+  setKioskElevationToken,
   type HubBootstrapState,
 } from './api/hubClient';
 import { TopBar } from './components/TopBar';
@@ -23,6 +31,11 @@ import { MobilePwaView, PairingClaimScreen } from './components/MobilePwaView';
 import { AutomationsPanel } from './components/AutomationsPanel';
 import { FileVaultPanel } from './components/FileVaultPanel';
 import { ConnectorsHandoffsPanel } from './components/ConnectorsHandoffsPanel';
+import { SupervisionSecurityPanel } from './components/SupervisionSecurityPanel';
+import { BackupPanel } from './components/BackupPanel';
+import { KidModeView } from './components/KidModeView';
+import { KioskView } from './components/KioskView';
+import { PinModal } from './components/PinModal';
 
 function readInitialPairCode(): string | null {
   if (typeof window === 'undefined') return null;
@@ -38,6 +51,11 @@ function isMobileRoute(): boolean {
   );
 }
 
+function isInitialKioskRoute(): boolean {
+  if (typeof window === 'undefined') return false;
+  return new URLSearchParams(window.location.search).get('mode') === 'kiosk';
+}
+
 export const App: React.FC = () => {
   const [pairCode, setPairCode] = useState<string | null>(() => readInitialPairCode());
   const [needsManualPair, setNeedsManualPair] = useState(false);
@@ -45,6 +63,7 @@ export const App: React.FC = () => {
     typeof window !== 'undefined' ? window.innerWidth < 768 : false
   );
   const [forceDesktop, setForceDesktop] = useState(false);
+  const [forceKiosk, setForceKiosk] = useState(() => isInitialKioskRoute());
 
   const [bootstrap, setBootstrap] = useState<HubBootstrapState | null>(null);
   const [activeBotId, setActiveBotId] = useState<string>('scheduler');
@@ -58,6 +77,25 @@ export const App: React.FC = () => {
   const [wsConnected, setWsConnected] = useState(false);
   const [aclNotice, setAclNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Phase 4 state: PIN modal, Kid mode data, Kitchen Kiosk dashboard + elevation
+  const [pinModal, setPinModal] = useState<{
+    mode: 'unlock' | 'change-pin';
+    member: FamilyMember & { hasPin?: boolean };
+    requireCurrentPin?: boolean;
+  } | null>(null);
+  const [kioskDashboard, setKioskDashboard] = useState<KioskDashboard | null>(null);
+  const [kioskElevation, setKioskElevation] = useState<KioskElevationStatus | null>(null);
+  const [kioskLoading, setKioskLoading] = useState(false);
+  const [kioskError, setKioskError] = useState<string | null>(null);
+  const [kidChores, setKidChores] = useState<Chore[]>([]);
+  const [kidLimitStatus, setKidLimitStatus] = useState<{
+    limits: ChildLimits;
+    messagesUsedToday: number;
+    remainingMessages: number | null;
+    inQuietHours: boolean;
+  } | null>(null);
+  const idleTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     const onResize = () => setIsNarrowViewport(window.innerWidth < 768);
@@ -126,6 +164,37 @@ export const App: React.FC = () => {
   const loadSpaceData = useCallback(async () => {
     if (!bootstrap || !activeMember) return;
     const { activeMemberId, activeSpaceId } = bootstrap;
+
+    if (activeMember.role === 'kiosk' || forceKiosk) {
+      setKioskLoading(true);
+      setKioskError(null);
+      try {
+        const dash = await hubClient.getKioskDashboard('kiosk');
+        setKioskDashboard(dash);
+        setKioskElevation(dash.elevation);
+      } catch (err) {
+        setKioskError(err instanceof Error ? err.message : 'Failed to load kiosk board.');
+      } finally {
+        setKioskLoading(false);
+      }
+      return;
+    }
+
+    if (activeMember.role === 'child') {
+      try {
+        const [chores, limitStatus, dash] = await Promise.all([
+          hubClient.listChores(activeMemberId),
+          hubClient.getMyLimitStatus(activeMemberId),
+          hubClient.getKioskDashboard(activeMemberId),
+        ]);
+        setKidChores(chores);
+        setKidLimitStatus(limitStatus);
+        setKioskDashboard(dash);
+      } catch {
+        // Ignore transient kid helper load failures
+      }
+    }
+
     const botEntry = bootstrap.bots.find((b) => b.manifest.id === activeBotId);
 
     const spaceBot =
@@ -181,11 +250,52 @@ export const App: React.FC = () => {
       setMessages([]);
       setMemories([]);
     }
-  }, [bootstrap, activeMember, activeBotId]);
+  }, [bootstrap, activeMember, activeBotId, forceKiosk]);
 
   useEffect(() => {
     void loadSpaceData();
   }, [loadSpaceData]);
+
+  // Client-side host idle auto-lock synced with securitySettings.idleTimeoutMs
+  useEffect(() => {
+    const token = getHostSessionToken();
+    const session = bootstrap?.hostSession;
+    if (!token || !session || session.locked || bootstrap?.authMode !== 'loopback') {
+      return;
+    }
+
+    const timeoutMs = session.idleTimeoutMs || 300_000;
+    const resetTimer = () => {
+      if (idleTimerRef.current !== null) {
+        window.clearTimeout(idleTimerRef.current);
+      }
+      idleTimerRef.current = window.setTimeout(() => {
+        void hubClient.lockHostSession().then(() => {
+          setActiveSection('bot');
+          void loadBootstrap('kiosk', 'family:shared');
+        });
+      }, timeoutMs);
+    };
+
+    resetTimer();
+    const events: Array<keyof WindowEventMap> = [
+      'pointerdown',
+      'keydown',
+      'mousemove',
+      'scroll',
+    ];
+    for (const evt of events) {
+      window.addEventListener(evt, resetTimer, { passive: true });
+    }
+    return () => {
+      if (idleTimerRef.current !== null) {
+        window.clearTimeout(idleTimerRef.current);
+      }
+      for (const evt of events) {
+        window.removeEventListener(evt, resetTimer);
+      }
+    };
+  }, [bootstrap?.hostSession, bootstrap?.authMode, loadBootstrap]);
 
   // Space-isolated live WebSocket subscription
   useEffect(() => {
@@ -194,6 +304,12 @@ export const App: React.FC = () => {
       onStatusChange: setWsConnected,
       onEvent: (event: RealtimeEvent) => {
         if (event.type === 'hub:ready') return;
+        if (event.type === 'security.locked') {
+          setHostSessionToken(null);
+          setActiveSection('bot');
+          void loadBootstrap('kiosk', 'family:shared');
+          return;
+        }
         if (event.spaceId && event.spaceId !== bootstrap.activeSpaceId) return;
 
         if (event.type === 'chat.message') {
@@ -222,7 +338,9 @@ export const App: React.FC = () => {
           event.type === 'suggestion.updated' ||
           event.type === 'automation.triggered' ||
           event.type === 'vault.updated' ||
-          event.type === 'orchestration.message'
+          event.type === 'orchestration.message' ||
+          event.type === 'chore.updated' ||
+          event.type === 'backup.completed'
         ) {
           void loadSpaceData();
         }
@@ -230,7 +348,7 @@ export const App: React.FC = () => {
     });
 
     return disconnect;
-  }, [bootstrap, activeBotId, loadSpaceData]);
+  }, [bootstrap, activeBotId, loadSpaceData, loadBootstrap]);
 
   const handleClaimPairing = async (code: string, deviceLabel?: string) => {
     await hubClient.claimPairingInvite(code, deviceLabel);
@@ -251,13 +369,42 @@ export const App: React.FC = () => {
   };
 
   const handleSelectMember = (memberId: string) => {
-    if (activeSection === 'settings') {
-      const target = bootstrap?.members.find((m) => m.id === memberId);
-      if (target && target.role !== 'parent') {
-        setActiveSection('bot');
-      }
+    const target = bootstrap?.members.find((m) => m.id === memberId);
+    if (!target) return;
+
+    if (target.role === 'kiosk') {
+      setForceKiosk(true);
+      setHostSessionToken(null);
+      setKioskElevationToken(null);
+      setActiveSection('bot');
+      void loadBootstrap('kiosk', 'family:shared');
+      return;
     }
-    void loadBootstrap(memberId, bootstrap?.activeSpaceId);
+
+    if (target.hasPin) {
+      setPinModal({ mode: 'unlock', member: target });
+      return;
+    }
+
+    setForceKiosk(false);
+    setHostSessionToken(null);
+    setKioskElevationToken(null);
+    if (
+      (activeSection === 'settings' ||
+        activeSection === 'supervision' ||
+        activeSection === 'backup') &&
+      target.role !== 'parent'
+    ) {
+      setActiveSection('bot');
+    }
+    void loadBootstrap(memberId, undefined);
+  };
+
+  const handleLockHostSession = async () => {
+    await hubClient.lockHostSession();
+    setKioskElevationToken(null);
+    setActiveSection('bot');
+    await loadBootstrap('kiosk', 'family:shared');
   };
 
   const handleSelectSpace = (spaceId: SpaceId) => {
@@ -327,7 +474,8 @@ export const App: React.FC = () => {
   const handleApproveAsk = async (
     itemId: string,
     optionId: string,
-    verifiedWithPin: boolean
+    verifiedWithPin: boolean,
+    pin?: string
   ) => {
     if (!bootstrap) return;
     const spaceBot =
@@ -341,7 +489,8 @@ export const App: React.FC = () => {
       bootstrap.activeSpaceId,
       itemId,
       optionId,
-      verifiedWithPin
+      verifiedWithPin,
+      pin
     );
     setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
   };
@@ -413,6 +562,104 @@ export const App: React.FC = () => {
     );
   }
 
+  const renderPinModal = () =>
+    pinModal ? (
+      <PinModal
+        open={true}
+        mode={pinModal.mode}
+        member={pinModal.member}
+        requireCurrentPin={pinModal.requireCurrentPin}
+        onSubmit={async ({ pin, currentPin }) => {
+          if (pinModal.mode === 'unlock') {
+            await hubClient.unlockProfile(pinModal.member.id, pin);
+            setForceKiosk(false);
+            setPinModal(null);
+            await loadBootstrap(pinModal.member.id, undefined);
+          } else {
+            await hubClient.setMemberPin(pinModal.member.id, {
+              targetMemberId: pinModal.member.id,
+              pin,
+              currentPin,
+            });
+            setPinModal(null);
+            await loadBootstrap(bootstrap.activeMemberId, bootstrap.activeSpaceId);
+          }
+        }}
+        onClose={() => setPinModal(null)}
+      />
+    ) : null;
+
+  if (activeMember.role === 'kiosk' || forceKiosk) {
+    return (
+      <>
+        <KioskView
+          members={bootstrap.members}
+          dashboard={kioskDashboard}
+          elevation={kioskElevation}
+          loading={kioskLoading}
+          error={kioskError}
+          onToggleChore={async (choreId, avatarMemberId) => {
+            await hubClient.toggleKioskChore('kiosk', choreId, avatarMemberId);
+            await loadSpaceData();
+          }}
+          onElevate={async (parentMemberId, pin) => {
+            const res = await hubClient.elevateKiosk(parentMemberId, pin);
+            setKioskElevation(res.elevation);
+            await loadSpaceData();
+          }}
+          onEndElevation={async () => {
+            await hubClient.endKioskElevation();
+            setKioskElevation(null);
+            await loadSpaceData();
+          }}
+          onRefresh={loadSpaceData}
+          onExitKiosk={handleSelectMember}
+        />
+        {renderPinModal()}
+      </>
+    );
+  }
+
+  if (activeMember.role === 'child') {
+    return (
+      <>
+        <KidModeView
+          member={activeMember}
+          members={bootstrap.members}
+          activeSpaceId={bootstrap.activeSpaceId}
+          permittedSpaces={permittedSpaces}
+          bots={bootstrap.bots}
+          activeBotId={activeBotId}
+          workspace={botWorkspace}
+          messages={messages}
+          chores={kidChores}
+          todaySchedule={kioskDashboard?.todaySchedule ?? []}
+          limitStatus={kidLimitStatus}
+          onSelectMember={handleSelectMember}
+          onSelectSpace={handleSelectSpace}
+          onSelectBot={handleSelectBot}
+          onSendMessage={async (content) => {
+            await handleSendMessage(content);
+            await loadSpaceData();
+          }}
+          onToggleChore={async (choreId) => {
+            await hubClient.toggleKioskChore(activeMember.id, choreId, activeMember.id);
+            await loadSpaceData();
+          }}
+          onOpenKiosk={() => setForceKiosk(true)}
+          onOpenChangePin={() =>
+            setPinModal({
+              mode: 'change-pin',
+              member: activeMember,
+              requireCurrentPin: Boolean(activeMember.hasPin),
+            })
+          }
+        />
+        {renderPinModal()}
+      </>
+    );
+  }
+
   const needsYouCount = items.filter((item) => item.status === 'needs_you').length;
 
   return (
@@ -423,7 +670,17 @@ export const App: React.FC = () => {
         activeSpaceId={bootstrap.activeSpaceId}
         hubUrl={bootstrap.hubUrl}
         runtimeLabel={bootstrap.runtimeLabel}
+        hasActivePinSession={Boolean(getHostSessionToken())}
         onSelectMember={handleSelectMember}
+        onLockSession={() => void handleLockHostSession()}
+        onOpenKiosk={() => setForceKiosk(true)}
+        onOpenChangePin={() =>
+          setPinModal({
+            mode: 'change-pin',
+            member: activeMember,
+            requireCurrentPin: Boolean(activeMember.hasPin),
+          })
+        }
       />
 
       <div className="flex flex-1 overflow-hidden">
@@ -462,6 +719,7 @@ export const App: React.FC = () => {
               member={activeMember}
               activeSpaceId={bootstrap.activeSpaceId}
               items={items}
+              hasConfiguredPin={Boolean(activeMember.hasPin)}
               onApproveAsk={handleApproveAsk}
             />
           )}
@@ -494,6 +752,19 @@ export const App: React.FC = () => {
             />
           )}
 
+          {activeSection === 'supervision' && (
+            <SupervisionSecurityPanel
+              activeMember={activeMember}
+              members={bootstrap.members}
+              bots={bootstrap.bots}
+              onSecurityChanged={() =>
+                void loadBootstrap(bootstrap.activeMemberId, bootstrap.activeSpaceId)
+              }
+            />
+          )}
+
+          {activeSection === 'backup' && <BackupPanel activeMember={activeMember} />}
+
           {activeSection === 'settings' && (
             <SettingsPairingPanel
               activeMember={activeMember}
@@ -502,6 +773,7 @@ export const App: React.FC = () => {
           )}
         </main>
       </div>
+      {renderPinModal()}
     </div>
   );
 };

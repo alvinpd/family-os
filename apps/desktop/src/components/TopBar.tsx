@@ -1,14 +1,20 @@
 import React from 'react';
-import { Lock, ShieldCheck, Radio } from 'lucide-react';
+import { KeyRound, Lock, Monitor, Radio, ShieldCheck } from 'lucide-react';
 import type { FamilyMember, SpaceId } from '@family-os/shared';
 
 interface TopBarProps {
-  members: Array<FamilyMember & { effectivePermittedSpaces: SpaceId[] }>;
-  activeMember: FamilyMember & { effectivePermittedSpaces: SpaceId[] };
+  members: Array<
+    FamilyMember & { effectivePermittedSpaces: SpaceId[]; hasPin?: boolean }
+  >;
+  activeMember: FamilyMember & { effectivePermittedSpaces: SpaceId[]; hasPin?: boolean };
   activeSpaceId: SpaceId;
   hubUrl: string;
   runtimeLabel: string;
+  hasActivePinSession?: boolean;
   onSelectMember: (memberId: string) => void;
+  onLockSession?: () => void;
+  onOpenKiosk?: () => void;
+  onOpenChangePin?: () => void;
 }
 
 const SPACE_BADGE_STYLES: Record<string, string> = {
@@ -23,7 +29,11 @@ export const TopBar: React.FC<TopBarProps> = ({
   activeSpaceId,
   hubUrl,
   runtimeLabel,
+  hasActivePinSession = false,
   onSelectMember,
+  onLockSession,
+  onOpenKiosk,
+  onOpenChangePin,
 }) => {
   const spaceStyle =
     SPACE_BADGE_STYLES[activeSpaceId] ?? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30';
@@ -74,16 +84,56 @@ export const TopBar: React.FC<TopBarProps> = ({
                 style={{ backgroundColor: member.avatarColor }}
               />
               <span>{member.displayName}</span>
-              {member.requiresPin && <Lock className="h-3 w-3 text-amber-400/80" />}
+              {(member.hasPin || member.requiresPin) && (
+                <Lock className="h-3 w-3 text-amber-400/80" />
+              )}
             </button>
           );
         })}
       </div>
 
-      {/* Embedded Hub Status */}
-      <div className="hidden items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-1 text-[11px] text-slate-400 xl:flex">
-        <Radio className="h-3.5 w-3.5 text-emerald-400" />
-        <span className="font-mono">{hubUrl.replace(/^http:\/\//, '')}</span>
+      {/* Embedded Hub Status + Quick Security Actions */}
+      <div className="flex items-center gap-2">
+        {activeMember.role !== 'kiosk' && onOpenChangePin && (
+          <button
+            type="button"
+            onClick={onOpenChangePin}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+            title="Set or change your personal 4–8 digit PIN"
+          >
+            <KeyRound className="h-3 w-3 text-amber-400" />
+            <span>PIN</span>
+          </button>
+        )}
+
+        {hasActivePinSession && onLockSession && (
+          <button
+            type="button"
+            onClick={onLockSession}
+            className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/20"
+            title="Lock host profile immediately back to family:shared"
+          >
+            <Lock className="h-3 w-3" />
+            <span>Lock</span>
+          </button>
+        )}
+
+        {onOpenKiosk && (
+          <button
+            type="button"
+            onClick={onOpenKiosk}
+            className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/20"
+            title="Switch to Kitchen Kiosk ambient view (family:shared only)"
+          >
+            <Monitor className="h-3 w-3" />
+            <span>Kiosk</span>
+          </button>
+        )}
+
+        <div className="hidden items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-1 text-[11px] text-slate-400 xl:flex">
+          <Radio className="h-3.5 w-3.5 text-emerald-400" />
+          <span className="font-mono">{hubUrl.replace(/^http:\/\//, '')}</span>
+        </div>
       </div>
     </header>
   );

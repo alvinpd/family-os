@@ -4,19 +4,31 @@ import type {
   AutomationCreateInput,
   AutomationRun,
   AutomationUpdateInput,
+  BackupConfig,
+  BackupRestoreResult,
+  BackupRunResult,
+  BackupStatusResponse,
   BotManifest,
   BotWorkspace,
   ChatMessage,
+  ChildLimits,
+  ChildLimitsUpdateInput,
+  Chore,
   ConfigurableProviderName,
   ConnectorConfigInput,
   ConnectorId,
   ConnectorInvocationResult,
   FamilyMember,
+  HostSecuritySettings,
+  HostSessionStatus,
   HouseholdItem,
   InterBotMessageRecord,
+  KioskDashboard,
+  KioskElevationStatus,
   LlmProviderName,
   MaskedConnectorStatus,
   MaskedProviderStatus,
+  MemberPinStatus,
   MemoryEntry,
   NetworkSettings,
   PairedDevice,
@@ -29,7 +41,23 @@ import type {
   UndoableActionRef,
   UsageSummaryResponse,
   VaultDocument,
+  WeeklyStudySummary,
 } from '@family-os/shared';
+
+export interface BiometricAvailability {
+  available: boolean;
+  implemented: boolean;
+  platform: string;
+  provider: string;
+  reason: string;
+}
+
+export interface BiometricAuthResult {
+  verified: boolean;
+  implemented: boolean;
+  provider: string;
+  message: string;
+}
 
 export interface TauriHubStatus {
   running: boolean;
@@ -55,7 +83,18 @@ export interface HubBootstrapState {
   runtimeLabel: string;
   authMode: 'bearer' | 'loopback';
   pairedDevice: PairedDevice | null;
-  members: Array<FamilyMember & { effectivePermittedSpaces: SpaceId[] }>;
+  locked: boolean;
+  requestedMemberId: string;
+  hostSession: HostSessionStatus | null;
+  kioskElevation: KioskElevationStatus | null;
+  securitySettings: HostSecuritySettings | null;
+  members: Array<
+    FamilyMember & {
+      effectivePermittedSpaces: SpaceId[];
+      hasPin?: boolean;
+      lockedUntil?: string | null;
+    }
+  >;
   spaces: Space[];
   activeMemberId: string;
   activeSpaceId: SpaceId;
@@ -83,6 +122,26 @@ export interface CreatedPairingInviteResponse {
 const DEFAULT_HUB_URL = import.meta.env.VITE_HUB_URL ?? 'http://127.0.0.1:4848';
 const DEVICE_TOKEN_KEY = 'family_os_device_token';
 const DEVICE_LABEL_KEY = 'family_os_device_label';
+
+// Short-lived host session & kiosk elevation tokens are held strictly in memory
+let activeHostSessionToken: string | null = null;
+let activeKioskElevationToken: string | null = null;
+
+export function getHostSessionToken(): string | null {
+  return activeHostSessionToken;
+}
+
+export function setHostSessionToken(token: string | null): void {
+  activeHostSessionToken = token;
+}
+
+export function getKioskElevationToken(): string | null {
+  return activeKioskElevationToken;
+}
+
+export function setKioskElevationToken(token: string | null): void {
+  activeKioskElevationToken = token;
+}
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -185,6 +244,15 @@ async function hubFetch<T>(
     headers['x-member-id'] = options.memberId;
   }
 
+  if (!options.skipAuthToken) {
+    if (activeHostSessionToken) {
+      headers['x-host-session'] = activeHostSessionToken;
+    }
+    if (activeKioskElevationToken) {
+      headers['x-kiosk-elevation'] = activeKioskElevationToken;
+    }
+  }
+
   if (options.botId) headers['x-bot-id'] = options.botId;
   if (options.spaceId) headers['x-space-id'] = options.spaceId;
 
@@ -227,15 +295,28 @@ export class HubClient {
     const profiles = await hubFetch<{
       authMode: 'bearer' | 'loopback';
       authenticatedMemberId?: string;
+      requestedMemberId?: string;
+      locked?: boolean;
+      hostSession?: HostSessionStatus | null;
+      kioskElevation?: KioskElevationStatus | null;
+      securitySettings?: HostSecuritySettings | null;
       device?: PairedDevice | null;
-      members: Array<FamilyMember & { effectivePermittedSpaces: SpaceId[] }>;
+      members: Array<
+        FamilyMember & {
+          effectivePermittedSpaces: SpaceId[];
+          hasPin?: boolean;
+          lockedUntil?: string | null;
+        }
+      >;
       spaces: Space[];
     }>(this.hubUrl, '/api/profiles', { memberId });
 
     const preferredId =
       profiles.authMode === 'bearer'
         ? profiles.authenticatedMemberId
-        : (memberId ?? profiles.authenticatedMemberId);
+        : profiles.locked
+          ? profiles.authenticatedMemberId
+          : (memberId ?? profiles.authenticatedMemberId);
     const activeMember =
       profiles.members.find((m) => m.id === preferredId) ?? profiles.members[0]!;
     const activeSpaceId: SpaceId =
@@ -255,6 +336,11 @@ export class HubClient {
       runtimeLabel: this.runtimeLabel,
       authMode: profiles.authMode ?? 'loopback',
       pairedDevice: profiles.device ?? null,
+      locked: Boolean(profiles.locked),
+      requestedMemberId: profiles.requestedMemberId ?? activeMember.id,
+      hostSession: profiles.hostSession ?? null,
+      kioskElevation: profiles.kioskElevation ?? null,
+      securitySettings: profiles.securitySettings ?? null,
       members: profiles.members,
       spaces: profiles.spaces,
       activeMemberId: activeMember.id,
@@ -282,7 +368,8 @@ export class HubClient {
     spaceId: SpaceId,
     itemId: string,
     optionId: string,
-    verifiedWithPin: boolean
+    verifiedWithPin: boolean,
+    pin?: string
   ): Promise<HouseholdItem> {
     const res = await hubFetch<{ item: HouseholdItem }>(
       this.hubUrl,
@@ -292,7 +379,7 @@ export class HubClient {
         memberId,
         botId,
         spaceId,
-        body: { optionId, verifiedWithPin },
+        body: { optionId, verifiedWithPin, ...(pin ? { pin } : {}) },
       }
     );
     return res.item;
@@ -657,6 +744,12 @@ export class HubClient {
     } else {
       headers['x-member-id'] = memberId;
     }
+    if (activeHostSessionToken) {
+      headers['x-host-session'] = activeHostSessionToken;
+    }
+    if (activeKioskElevationToken) {
+      headers['x-kiosk-elevation'] = activeKioskElevationToken;
+    }
 
     const res = await fetch(`${this.hubUrl}/api/vault/documents/${docId}/download`, {
       method: 'GET',
@@ -747,6 +840,12 @@ export class HubClient {
     } else {
       headers['x-member-id'] = memberId;
     }
+    if (activeHostSessionToken) {
+      headers['x-host-session'] = activeHostSessionToken;
+    }
+    if (activeKioskElevationToken) {
+      headers['x-kiosk-elevation'] = activeKioskElevationToken;
+    }
 
     const res = await fetch(`${this.hubUrl}/api/connectors/${connectorId}/invoke`, {
       method: 'POST',
@@ -789,6 +888,296 @@ export class HubClient {
       memberId,
       spaceId: input.spaceId,
       body: input,
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Phase 4: Host Security, PIN Step-Up, Biometric Stub, Supervision, Kiosk & Backup
+  // ---------------------------------------------------------------------------
+
+  async getBiometricAvailability(): Promise<BiometricAvailability> {
+    if (isTauriRuntime()) {
+      try {
+        return await invoke<BiometricAvailability>('get_biometric_availability');
+      } catch {
+        // Fallback when Tauri bridge unavailable
+      }
+    }
+    return {
+      available: false,
+      implemented: false,
+      platform: 'web',
+      provider: 'Windows Hello / Touch ID',
+      reason: 'OS biometric verification hook is stubbed in the Tauri shell; use PIN verification.',
+    };
+  }
+
+  async requestBiometricVerification(reason: string): Promise<BiometricAuthResult> {
+    if (isTauriRuntime()) {
+      try {
+        return await invoke<BiometricAuthResult>('request_biometric_verification', { reason });
+      } catch {
+        // Fallback
+      }
+    }
+    return {
+      verified: false,
+      implemented: false,
+      provider: 'Windows Hello / Touch ID',
+      message: `OS biometric hook is not enabled in browser mode (requested for: ${reason}). Use PIN verification.`,
+    };
+  }
+
+  async unlockProfile(
+    memberId: string,
+    pin?: string,
+    idleTimeoutMs?: number
+  ): Promise<{ token: string; session: HostSessionStatus; member: FamilyMember }> {
+    await this.ensureEndpoint();
+    const res = await hubFetch<{
+      token: string;
+      session: HostSessionStatus;
+      member: FamilyMember;
+    }>(this.hubUrl, '/api/auth/unlock', {
+      method: 'POST',
+      skipAuthToken: true,
+      body: { memberId, pin, idleTimeoutMs },
+    });
+    setHostSessionToken(res.token);
+    return res;
+  }
+
+  async lockHostSession(): Promise<void> {
+    await this.ensureEndpoint();
+    await hubFetch(this.hubUrl, '/api/auth/lock', {
+      method: 'POST',
+    }).catch(() => undefined);
+    setHostSessionToken(null);
+  }
+
+  async getHostSessionStatus(memberId: string, peek = true): Promise<{
+    locked: boolean;
+    memberId: string;
+    role: string;
+    effectiveClearance: SpaceId[];
+    hasFreshPin: boolean;
+    session: HostSessionStatus | null;
+  }> {
+    return hubFetch(this.hubUrl, `/api/auth/session${peek ? '?peek=true' : ''}`, {
+      memberId,
+    });
+  }
+
+  async confirmTier3StepUp(
+    memberId: string,
+    pin: string
+  ): Promise<{ verified: true; memberId: string; pinVerifiedAt: string; freshPinExpiresAt: string }> {
+    return hubFetch(this.hubUrl, '/api/auth/step-up', {
+      method: 'POST',
+      memberId,
+      body: { pin },
+    });
+  }
+
+  async getSecuritySettings(memberId: string): Promise<HostSecuritySettings> {
+    const res = await hubFetch<{ settings: HostSecuritySettings }>(
+      this.hubUrl,
+      '/api/security/settings',
+      { memberId }
+    );
+    return res.settings;
+  }
+
+  async updateSecuritySettings(
+    memberId: string,
+    patch: Partial<HostSecuritySettings>
+  ): Promise<HostSecuritySettings> {
+    const res = await hubFetch<{ settings: HostSecuritySettings }>(
+      this.hubUrl,
+      '/api/security/settings',
+      {
+        method: 'PUT',
+        memberId,
+        body: patch,
+      }
+    );
+    return res.settings;
+  }
+
+  async listPinStatuses(memberId: string): Promise<MemberPinStatus[]> {
+    const res = await hubFetch<{ pins: MemberPinStatus[] }>(
+      this.hubUrl,
+      '/api/security/pins',
+      { memberId }
+    );
+    return res.pins;
+  }
+
+  async setMemberPin(
+    actorMemberId: string,
+    input: { targetMemberId?: string; pin: string; currentPin?: string }
+  ): Promise<MemberPinStatus> {
+    const res = await hubFetch<{ pinStatus: MemberPinStatus }>(
+      this.hubUrl,
+      '/api/security/pin',
+      {
+        method: 'POST',
+        memberId: actorMemberId,
+        body: input,
+      }
+    );
+    return res.pinStatus;
+  }
+
+  async listSupervisionLimits(memberId: string): Promise<ChildLimits[]> {
+    const res = await hubFetch<{ limits: ChildLimits[] }>(
+      this.hubUrl,
+      '/api/supervision/limits',
+      { memberId }
+    );
+    return res.limits;
+  }
+
+  async getMyLimitStatus(memberId: string): Promise<{
+    limits: ChildLimits;
+    messagesUsedToday: number;
+    remainingMessages: number | null;
+    inQuietHours: boolean;
+  }> {
+    return hubFetch(this.hubUrl, '/api/supervision/my-limits', { memberId });
+  }
+
+  async updateSupervisionLimits(
+    memberId: string,
+    targetMemberId: string,
+    patch: ChildLimitsUpdateInput
+  ): Promise<ChildLimits> {
+    const res = await hubFetch<{ limits: ChildLimits }>(
+      this.hubUrl,
+      `/api/supervision/limits/${targetMemberId}`,
+      {
+        method: 'PUT',
+        memberId,
+        body: patch,
+      }
+    );
+    return res.limits;
+  }
+
+  async getWeeklyStudySummary(memberId: string, days = 7): Promise<WeeklyStudySummary> {
+    return hubFetch<WeeklyStudySummary>(
+      this.hubUrl,
+      `/api/study/summary?days=${days}`,
+      { memberId }
+    );
+  }
+
+  async getKioskDashboard(memberId = 'kiosk'): Promise<KioskDashboard> {
+    return hubFetch<KioskDashboard>(this.hubUrl, '/api/kiosk/dashboard', { memberId });
+  }
+
+  async listChores(memberId: string): Promise<Chore[]> {
+    const res = await hubFetch<{ chores: Chore[] }>(this.hubUrl, '/api/chores', { memberId });
+    return res.chores;
+  }
+
+  async toggleKioskChore(
+    memberId: string,
+    choreId: string,
+    avatarMemberId?: string
+  ): Promise<Chore> {
+    const res = await hubFetch<{ chore: Chore }>(
+      this.hubUrl,
+      `/api/kiosk/chores/${choreId}/toggle`,
+      {
+        method: 'POST',
+        memberId,
+        body: avatarMemberId ? { avatarMemberId } : {},
+      }
+    );
+    return res.chore;
+  }
+
+  async elevateKiosk(
+    parentMemberId: string,
+    pin: string,
+    durationMs?: number
+  ): Promise<{ token: string; elevation: KioskElevationStatus }> {
+    const res = await hubFetch<{ token: string; elevation: KioskElevationStatus }>(
+      this.hubUrl,
+      '/api/kiosk/elevate',
+      {
+        method: 'POST',
+        memberId: 'kiosk',
+        body: { parentMemberId, pin, durationMs },
+      }
+    );
+    setKioskElevationToken(res.token);
+    return res;
+  }
+
+  async endKioskElevation(): Promise<void> {
+    await hubFetch(this.hubUrl, '/api/kiosk/elevation/end', {
+      method: 'POST',
+      memberId: 'kiosk',
+    }).catch(() => undefined);
+    setKioskElevationToken(null);
+  }
+
+  async getBackupStatus(memberId: string): Promise<BackupStatusResponse> {
+    return hubFetch<BackupStatusResponse>(this.hubUrl, '/api/backup/status', { memberId });
+  }
+
+  async updateBackupConfig(
+    memberId: string,
+    input: {
+      targetDir?: string;
+      enabled?: boolean;
+      cronExpr?: string;
+      retentionCount?: number;
+      passphrase?: string;
+    }
+  ): Promise<BackupConfig> {
+    const res = await hubFetch<{ config: BackupConfig }>(this.hubUrl, '/api/backup/config', {
+      method: 'PUT',
+      memberId,
+      body: input,
+    });
+    return res.config;
+  }
+
+  async runBackupNow(
+    memberId: string,
+    input: { passphrase?: string; targetDir?: string; retentionCount?: number }
+  ): Promise<BackupRunResult> {
+    return hubFetch<BackupRunResult>(this.hubUrl, '/api/backup/run', {
+      method: 'POST',
+      memberId,
+      body: input,
+    });
+  }
+
+  async verifyBackupArchive(
+    memberId: string,
+    archivePath: string,
+    passphrase: string
+  ): Promise<{ valid: true; createdAt: string; entryCount: number }> {
+    return hubFetch(this.hubUrl, '/api/backup/verify', {
+      method: 'POST',
+      memberId,
+      body: { archivePath, passphrase },
+    });
+  }
+
+  async restoreBackupArchive(
+    memberId: string,
+    archivePath: string,
+    passphrase: string
+  ): Promise<BackupRestoreResult> {
+    return hubFetch<BackupRestoreResult>(this.hubUrl, '/api/backup/restore', {
+      method: 'POST',
+      memberId,
+      body: { archivePath, passphrase },
     });
   }
 

@@ -1,5 +1,6 @@
 import React from 'react';
 import {
+  Archive,
   Bot,
   CheckSquare,
   FileLock2,
@@ -8,6 +9,7 @@ import {
   Lock,
   Plug,
   Settings,
+  Shield,
   Zap,
 } from 'lucide-react';
 import type { Role, Space, SpaceId } from '@family-os/shared';
@@ -19,6 +21,8 @@ export type NavSection =
   | 'automations'
   | 'vault'
   | 'connectors'
+  | 'supervision'
+  | 'backup'
   | 'settings';
 
 interface LeftRailProps {
@@ -118,21 +122,55 @@ export const LeftRail: React.FC<LeftRailProps> = ({
             </button>
 
             {memberRole === 'parent' && (
-              <button
-                type="button"
-                onClick={() => onSelectSection('settings')}
-                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
-                  activeSection === 'settings'
-                    ? 'bg-slate-800 text-white ring-1 ring-slate-700'
-                    : 'text-slate-300 hover:bg-slate-800/60'
-                }`}
-              >
-                <span className="flex items-center gap-2">
-                  <Settings className="h-3.5 w-3.5 text-amber-400" />
-                  <span>Pairing & Settings</span>
-                </span>
-                <span className="text-[10px] text-amber-400/90">Parents</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => onSelectSection('supervision')}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                    activeSection === 'supervision'
+                      ? 'bg-slate-800 text-white ring-1 ring-slate-700'
+                      : 'text-slate-300 hover:bg-slate-800/60'
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <Shield className="h-3.5 w-3.5 text-sky-400" />
+                    <span>Security & Kids</span>
+                  </span>
+                  <span className="text-[10px] text-amber-400/90">Parents</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onSelectSection('backup')}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                    activeSection === 'backup'
+                      ? 'bg-slate-800 text-white ring-1 ring-slate-700'
+                      : 'text-slate-300 hover:bg-slate-800/60'
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <Archive className="h-3.5 w-3.5 text-emerald-400" />
+                    <span>Encrypted Backup</span>
+                  </span>
+                  <span className="text-[10px] text-amber-400/90">Parents</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onSelectSection('settings')}
+                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                    activeSection === 'settings'
+                      ? 'bg-slate-800 text-white ring-1 ring-slate-700'
+                      : 'text-slate-300 hover:bg-slate-800/60'
+                  }`}
+                >
+                  <span className="flex items-center gap-2">
+                    <Settings className="h-3.5 w-3.5 text-amber-400" />
+                    <span>Pairing & Settings</span>
+                  </span>
+                  <span className="text-[10px] text-amber-400/90">Parents</span>
+                </button>
+              </>
             )}
 
             <button

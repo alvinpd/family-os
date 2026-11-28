@@ -85,6 +85,9 @@ interface AutomationRunRow {
  */
 export class AutomationEngine {
   private readonly unsubscribeBus: () => void;
+  private backupExecutor?: (
+    actor: FamilyMember
+  ) => Promise<{ output: string; metadata: Record<string, unknown> }>;
 
   constructor(
     private readonly db: SqliteAdapter,
@@ -97,6 +100,14 @@ export class AutomationEngine {
     this.unsubscribeBus = eventBus.onAny(async (eventName, payload) => {
       await this.handleEvent(eventName, payload);
     });
+  }
+
+  attachBackupExecutor(
+    executor: (
+      actor: FamilyMember
+    ) => Promise<{ output: string; metadata: Record<string, unknown> }>
+  ): void {
+    this.backupExecutor = executor;
   }
 
   dispose(): void {
@@ -473,11 +484,25 @@ export class AutomationEngine {
 
     let status: AutomationRun['status'] = 'failed';
     let output = '';
+    const extraMeta: Record<string, unknown> = {};
 
     try {
       if (!actor) {
         status = 'skipped';
         output = `Automation owner "${row.created_by_member_id}" not found.`;
+      } else if (row.prompt.startsWith('[SYSTEM:ENCRYPTED_BACKUP]')) {
+        if (actor.role !== 'parent') {
+          status = 'skipped';
+          output = 'Scheduled encrypted backup requires a parent owner.';
+        } else if (!this.backupExecutor) {
+          status = 'failed';
+          output = 'Backup executor is not attached to AutomationEngine.';
+        } else {
+          const backupRes = await this.backupExecutor(actor);
+          status = 'succeeded';
+          output = backupRes.output;
+          Object.assign(extraMeta, backupRes.metadata);
+        }
       } else {
         const bot = this.botLoader.loadBot(row.bot_id).manifest;
         const effective = computeEffectiveSpaces({
@@ -508,6 +533,7 @@ export class AutomationEngine {
 
     const completedAt = new Date().toISOString();
     const lastRunAtIso = effectiveNowIso ?? completedAt;
+    const mergedMetadata = { ...metadata, ...extraMeta };
     this.db.run(
       `INSERT INTO automation_runs (
         id, automation_id, bot_id, space_id, triggered_by, event_name,
@@ -522,7 +548,7 @@ export class AutomationEngine {
         eventName,
         status,
         output,
-        JSON.stringify(metadata),
+        JSON.stringify(mergedMetadata),
         startedAt,
         completedAt,
       ]

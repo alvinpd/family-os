@@ -90,13 +90,23 @@ export function maskApiKey(apiKey: string | undefined | null): string | null {
 export class SecretStore {
   public readonly dataDir: string;
   public readonly secretsFilePath: string;
-  private readonly masterKey: Buffer;
+  private readonly explicitMasterKey?: string | Buffer;
+  private masterKey: Buffer;
 
   constructor(options: SecretStoreOptions = {}) {
     this.dataDir = options.dataDir ?? path.join(os.homedir(), '.family-os');
     this.secretsFilePath =
       options.secretsFilePath ?? path.join(this.dataDir, 'secrets.enc.json');
+    this.explicitMasterKey = options.masterKey;
     this.masterKey = this.resolveMasterKey(options.masterKey);
+  }
+
+  reloadMasterKey(): void {
+    if (this.explicitMasterKey) {
+      this.masterKey = deriveKeyBytes(this.explicitMasterKey);
+      return;
+    }
+    this.masterKey = this.resolveMasterKey(undefined);
   }
 
   private resolveMasterKey(explicitKey?: string | Buffer): Buffer {

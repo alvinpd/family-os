@@ -8,12 +8,19 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import type { FamilyMember, HouseholdItem, SpaceId } from '@family-os/shared';
+import { PinModal } from './PinModal';
 
 interface ItemsInboxPanelProps {
   member: FamilyMember;
   activeSpaceId: SpaceId;
   items: HouseholdItem[];
-  onApproveAsk: (itemId: string, optionId: string, verifiedWithPin: boolean) => Promise<void>;
+  hasConfiguredPin?: boolean;
+  onApproveAsk: (
+    itemId: string,
+    optionId: string,
+    verifiedWithPin: boolean,
+    pin?: string
+  ) => Promise<void>;
 }
 
 const STATUS_BADGE: Record<HouseholdItem['status'], string> = {
@@ -28,13 +35,22 @@ export const ItemsInboxPanel: React.FC<ItemsInboxPanelProps> = ({
   member,
   activeSpaceId,
   items,
+  hasConfiguredPin = false,
   onApproveAsk,
 }) => {
   const [pinVerified, setPinVerified] = useState(false);
+  const [pendingStepUp, setPendingStepUp] = useState<{
+    item: HouseholdItem;
+    optionId: string;
+  } | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [busyItemId, setBusyItemId] = useState<string | null>(null);
 
   const handleVote = async (item: HouseholdItem, optionId: string) => {
+    if (item.needsYou?.riskTier === 3 && hasConfiguredPin) {
+      setPendingStepUp({ item, optionId });
+      return;
+    }
     setFeedback(null);
     setBusyItemId(item.id);
     try {
@@ -198,6 +214,20 @@ export const ItemsInboxPanel: React.FC<ItemsInboxPanelProps> = ({
           </div>
         )}
       </div>
+
+      <PinModal
+        open={Boolean(pendingStepUp)}
+        mode="step-up"
+        member={member}
+        onSubmit={async ({ pin }) => {
+          if (!pendingStepUp) return;
+          const { item, optionId } = pendingStepUp;
+          await onApproveAsk(item.id, optionId, true, pin);
+          setFeedback(`Recorded PIN-verified "${optionId}" for "${item.title}" as ${member.displayName}.`);
+          setPendingStepUp(null);
+        }}
+        onClose={() => setPendingStepUp(null)}
+      />
     </div>
   );
 };

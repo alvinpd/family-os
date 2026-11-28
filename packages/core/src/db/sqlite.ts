@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { backup, DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
 export interface SqliteAdapter {
   readonly dbPath: string;
@@ -9,6 +9,8 @@ export interface SqliteAdapter {
   all<T = Record<string, unknown>>(sql: string, params?: SQLInputValue[]): T[];
   get<T = Record<string, unknown>>(sql: string, params?: SQLInputValue[]): T | undefined;
   run(sql: string, params?: SQLInputValue[]): { changes: number | bigint; lastInsertRowid: number | bigint };
+  backupTo(destinationPath: string): Promise<number>;
+  reopen(): void;
   close(): void;
 }
 
@@ -295,6 +297,72 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_inter_bot_space_ts ON inter_bot_messages(space_id, created_at DESC);
     `,
   },
+  {
+    version: 4,
+    name: 'phase4_security_supervision_kiosk_chores',
+    sql: `
+      CREATE TABLE IF NOT EXISTS member_pins (
+        member_id TEXT PRIMARY KEY,
+        pin_hash TEXT NOT NULL,
+        pin_salt TEXT NOT NULL,
+        scrypt_n INTEGER NOT NULL DEFAULT 16384,
+        scrypt_r INTEGER NOT NULL DEFAULT 8,
+        scrypt_p INTEGER NOT NULL DEFAULT 1,
+        failed_attempts INTEGER NOT NULL DEFAULT 0,
+        locked_until TEXT,
+        lockout_count INTEGER NOT NULL DEFAULT 0,
+        last_verified_at TEXT,
+        updated_by_member_id TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (member_id) REFERENCES members(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS host_sessions (
+        id TEXT PRIMARY KEY,
+        member_id TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        idle_timeout_ms INTEGER NOT NULL,
+        unlocked_at TEXT NOT NULL,
+        last_activity_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        pin_verified_at TEXT NOT NULL,
+        revoked_at TEXT,
+        kind TEXT NOT NULL DEFAULT 'host',
+        FOREIGN KEY (member_id) REFERENCES members(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_host_sessions_member ON host_sessions(member_id, revoked_at);
+
+      CREATE TABLE IF NOT EXISTS child_limits (
+        member_id TEXT PRIMARY KEY,
+        allowed_bots_json TEXT,
+        quiet_hours_enabled INTEGER NOT NULL DEFAULT 0,
+        quiet_hours_start TEXT NOT NULL DEFAULT '21:00',
+        quiet_hours_end TEXT NOT NULL DEFAULT '07:00',
+        daily_message_cap INTEGER,
+        tutor_hint_mode INTEGER NOT NULL DEFAULT 1,
+        updated_by_member_id TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (member_id) REFERENCES members(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS chores (
+        id TEXT PRIMARY KEY,
+        space_id TEXT NOT NULL DEFAULT 'family:shared',
+        title TEXT NOT NULL,
+        assigned_member_id TEXT NOT NULL,
+        completed INTEGER NOT NULL DEFAULT 0,
+        completed_at TEXT,
+        completed_by_member_id TEXT,
+        due_date TEXT,
+        points INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (space_id) REFERENCES spaces(id),
+        FOREIGN KEY (assigned_member_id) REFERENCES members(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_chores_space_member ON chores(space_id, assigned_member_id);
+    `,
+  },
 ];
 
 /**
@@ -303,8 +371,8 @@ const MIGRATIONS: Migration[] = [
  */
 export class HouseholdDatabase implements SqliteAdapter {
   public readonly dbPath: string;
-  public readonly journalMode: string;
-  private readonly db: DatabaseSync;
+  public journalMode: string;
+  private db: DatabaseSync;
   private closed = false;
 
   constructor(dbPath: string = ':memory:') {
@@ -378,6 +446,30 @@ export class HouseholdDatabase implements SqliteAdapter {
   ): { changes: number | bigint; lastInsertRowid: number | bigint } {
     const stmt = this.db.prepare(sql);
     return stmt.run(...params);
+  }
+
+  async backupTo(destinationPath: string): Promise<number> {
+    if (this.closed) {
+      throw new Error('Cannot backup a closed HouseholdDatabase.');
+    }
+    fs.mkdirSync(path.dirname(destinationPath), { recursive: true });
+    return backup(this.db, destinationPath);
+  }
+
+  reopen(): void {
+    this.close();
+    if (this.dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(this.dbPath);
+    this.closed = false;
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
+    const modeRow = this.db.prepare('PRAGMA journal_mode = WAL;').get() as
+      | { journal_mode?: string }
+      | undefined;
+    this.journalMode = modeRow?.journal_mode ?? 'unknown';
+    this.runMigrations();
   }
 
   close(): void {

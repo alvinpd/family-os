@@ -77,6 +77,7 @@ export interface CreateMessageInput {
   senderType: 'member' | 'bot' | 'system';
   senderId: string;
   content: string;
+  createdAt?: string;
 }
 
 interface MemberRow {
@@ -589,7 +590,7 @@ export class PolicyRepository {
     const effective = this.requireEffectiveSpaces(ctx, 'messages:create');
     const targetSpace = effective[0]!;
     const id = `msg_${crypto.randomUUID().slice(0, 8)}`;
-    const now = new Date().toISOString();
+    const now = input.createdAt ?? new Date().toISOString();
 
     this.db.run(
       `INSERT INTO messages (id, space_id, bot_id, sender_type, sender_id, content, created_at)

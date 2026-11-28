@@ -3,6 +3,7 @@ import {
   canMemberAccessBot,
   computeEffectiveSpaces,
   evaluateActionTier,
+  isTutorHintModeRequired,
   NeedsYouTargetSchema,
   type AccessContext,
   type ActionRiskTier,
@@ -28,6 +29,12 @@ import {
   AccessDeniedError,
   type PolicyRepository,
 } from '../repository/policy-repository.js';
+import type { SupervisionManager } from '../security/supervision-manager.js';
+import {
+  buildTutorHintSystemPolicy,
+  filterTutorResponse,
+  isTutorToolAllowed,
+} from '../tutor/tutor-guardrails.js';
 
 export interface ExecutedToolResult {
   toolCallId: string;
@@ -53,6 +60,10 @@ export interface BotChatResult {
   createdMemories: MemoryEntry[];
   undoableActions: UndoableActionRef[];
   usage?: UsageLogEntry;
+  guardrailTriggered?: {
+    kind: 'tutor_hint_filter';
+    reason: string;
+  };
 }
 
 export interface BotRunnerEventSink {
@@ -192,13 +203,18 @@ function parseApprovalOptions(raw: unknown): NeedsYouOption[] {
 export class BotRunner {
   private orchestrator?: InterBotOrchestrator;
   private eventBus?: HubEventBus;
+  private supervisionManager?: SupervisionManager;
+  private readonly clock: () => Date;
 
   constructor(
     private readonly repository: PolicyRepository,
     private readonly botLoader: BotWorkspaceLoader,
     private readonly llmRouter: LlmRouter,
-    private readonly eventSink?: BotRunnerEventSink
-  ) {}
+    private readonly eventSink?: BotRunnerEventSink,
+    options?: { clock?: () => Date }
+  ) {
+    this.clock = options?.clock ?? (() => new Date());
+  }
 
   attachOrchestrator(orchestrator: InterBotOrchestrator): void {
     this.orchestrator = orchestrator;
@@ -206,6 +222,10 @@ export class BotRunner {
 
   attachEventBus(eventBus: HubEventBus): void {
     this.eventBus = eventBus;
+  }
+
+  attachSupervisionManager(manager: SupervisionManager): void {
+    this.supervisionManager = manager;
   }
 
   async runChat(input: {
@@ -216,7 +236,9 @@ export class BotRunner {
     localOnlyOverride?: boolean;
     handoffDepth?: number;
     readOnly?: boolean;
+    now?: Date;
   }): Promise<BotChatResult> {
+    const currentNow = input.now ?? this.clock();
     const workspace = this.botLoader.loadBot(input.botId);
     const bot = workspace.manifest;
     const ctx: AccessContext = {
@@ -263,11 +285,15 @@ export class BotRunner {
       });
     }
 
+    // 1b. Enforce parent-configured child/teen limits (allowed bots, quiet hours, daily message cap)
+    this.supervisionManager?.enforceChatLimits(input.member, bot.id, currentNow);
+
     // 2. Persist user message strictly in activeSpace
     const userMessage = this.repository.addMessage(ctx, {
       senderType: 'member',
       senderId: input.member.id,
       content: input.content,
+      createdAt: currentNow.toISOString(),
     });
 
     if (this.eventBus) {
@@ -295,7 +321,13 @@ export class BotRunner {
 
     // 3. Build system context strictly from SOUL.md, MEMORY.md, and PolicyRepository memories
     const scopedMemories = this.repository.listMemoryEntries(ctx, false);
-    const systemPrompt = this.buildSystemPrompt(
+    const tutorHintMode =
+      bot.id === 'tutor' &&
+      (this.supervisionManager
+        ? this.supervisionManager.isTutorHintModeActive(input.member)
+        : isTutorHintModeRequired(input.member.role));
+
+    let systemPrompt = this.buildSystemPrompt(
       workspace.soulMd,
       workspace.memoryMd,
       bot.guardrails.rules,
@@ -303,11 +335,24 @@ export class BotRunner {
       effectiveSpaces,
       scopedMemories
     );
+    if (tutorHintMode) {
+      systemPrompt = `${systemPrompt}\n\n${buildTutorHintSystemPolicy(input.member)}`;
+    }
 
     const history = this.repository.listMessages(ctx, 20).map((m) => ({
       role: (m.senderType === 'member' ? 'user' : 'assistant') as 'user' | 'assistant',
       content: m.content,
     }));
+
+    // Enforce code-level tool allowlist for Tutor & manifest-configured allowed_tools
+    let availableTools = input.readOnly ? [] : INTERNAL_BOT_TOOLS;
+    if (!input.readOnly && bot.id === 'tutor') {
+      availableTools = availableTools.filter((t) => isTutorToolAllowed(t.name));
+    }
+    if (!input.readOnly && bot.guardrails.allowed_tools) {
+      const manifestAllowed = new Set(bot.guardrails.allowed_tools);
+      availableTools = availableTools.filter((t) => manifestAllowed.has(t.name));
+    }
 
     // 4. Invoke Multi-Provider LLM Router
     const completion = await this.llmRouter.complete({
@@ -317,7 +362,7 @@ export class BotRunner {
       spaceId: input.activeSpace,
       systemPrompt,
       messages: history,
-      tools: input.readOnly ? [] : INTERNAL_BOT_TOOLS,
+      tools: availableTools,
       localOnly: input.localOnlyOverride,
     });
 
@@ -338,8 +383,37 @@ export class BotRunner {
       if (toolResult.undoable) undoableActions.push(toolResult.undoable);
     }
 
-    // 6. Compose final assistant reply incorporating tool execution outcomes
-    let replyContent = completion.text.trim();
+    // 6. Compose final assistant reply incorporating tool execution outcomes + Tutor hint filter
+    let rawReplyText = completion.text.trim();
+    let guardrailTriggered: BotChatResult['guardrailTriggered'];
+
+    if (bot.id === 'tutor' && tutorHintMode && rawReplyText.length > 0) {
+      const filtered = filterTutorResponse({
+        userPrompt: input.content,
+        replyText: rawReplyText,
+        member: input.member,
+        hintMode: true,
+      });
+      if (filtered.filtered) {
+        rawReplyText = filtered.text;
+        guardrailTriggered = {
+          kind: 'tutor_hint_filter',
+          reason: filtered.matchedRule ?? 'hint_mode',
+        };
+        this.repository.recordAudit({
+          actorMemberId: input.member.id,
+          botId: bot.id,
+          spaceId: input.activeSpace,
+          action: 'tutor:answer_filtered',
+          outcome: 'denied',
+          riskTier: 0,
+          reason: `Study Tutor hint-mode policy filtered direct solution (${guardrailTriggered.reason}).`,
+          metadata: { matchedRule: guardrailTriggered.reason },
+        });
+      }
+    }
+
+    let replyContent = rawReplyText;
     if (toolResults.length > 0) {
       const summaryLines = toolResults.map((r) => `• ${r.summary}`);
       if (replyContent.length > 0) {
@@ -356,6 +430,7 @@ export class BotRunner {
       senderType: 'bot',
       senderId: bot.id,
       content: replyContent,
+      createdAt: currentNow.toISOString(),
     });
 
     // 7. Broadcast space-isolated real-time event
@@ -384,6 +459,7 @@ export class BotRunner {
       createdMemories,
       undoableActions,
       usage: completion.usageLog,
+      ...(guardrailTriggered ? { guardrailTriggered } : {}),
     };
   }
 
@@ -431,6 +507,31 @@ export class BotRunner {
     runtime: { handoffDepth: number; readOnly: boolean }
   ): Promise<ExecutedToolResult> {
     const args = call.arguments ?? {};
+
+    if (
+      (ctx.bot.id === 'tutor' && !isTutorToolAllowed(call.name)) ||
+      (ctx.bot.guardrails.allowed_tools && !ctx.bot.guardrails.allowed_tools.includes(call.name))
+    ) {
+      const reason = `Tool "${call.name}" is blocked by bot "${ctx.bot.id}" tool restriction policy.`;
+      const audit = this.repository.recordAudit({
+        actorMemberId: ctx.member.id,
+        botId: ctx.bot.id,
+        spaceId: ctx.activeSpace,
+        action: ctx.bot.id === 'tutor' ? 'tutor:tool_blocked' : `tool:${call.name}:blocked`,
+        outcome: 'denied',
+        riskTier: 2,
+        reason,
+        metadata: { toolCallId: call.id, toolName: call.name },
+      });
+      return {
+        toolCallId: call.id,
+        toolName: call.name,
+        riskTier: 2,
+        outcome: 'denied',
+        summary: reason,
+        auditId: audit.id,
+      };
+    }
 
     if (runtime.readOnly && call.name !== 'search_memory') {
       return {

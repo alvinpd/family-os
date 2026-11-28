@@ -6,11 +6,11 @@ import {
   DEFAULT_MEMBERS,
   type AccessContext,
   type InterBotEnvelope,
-} from '@family-orca/shared';
+} from '@family-os/shared';
 import {
   AccessDeniedError,
   BotWorkspaceLoader,
-  FamilyOrcaHub,
+  FamilyOsHub,
   HouseholdDatabase,
   PolicyRepository,
 } from '../index.js';
@@ -31,9 +31,9 @@ afterEach(() => {
   }
 });
 
-describe('@family-orca/core — Zero-Leakage ACL, Handoffs, Needs You, Bot Loader & Hub', () => {
+describe('@family-os/core — Zero-Leakage ACL, Handoffs, Needs You, Bot Loader & Hub', () => {
   it('seeds and loads all 5 starter bots (bot.yaml, SOUL.md, MEMORY.md) and persists updates', () => {
-    const tmp = createTempDir('family-orca-bots-');
+    const tmp = createTempDir('family-os-bots-');
     const loader = new BotWorkspaceLoader({ botsDir: path.join(tmp, 'bots') });
 
     const seeded = loader.seedStarterBots(TEMPLATES_DIR);
@@ -65,7 +65,7 @@ describe('@family-orca/core — Zero-Leakage ACL, Handoffs, Needs You, Bot Loade
   });
 
   it('enforces zero-leakage SQLite queries across Spaces (child/teen/parent/private)', () => {
-    const tmp = createTempDir('family-orca-db-');
+    const tmp = createTempDir('family-os-db-');
     const db = new HouseholdDatabase(path.join(tmp, 'household.db'));
     expect(db.journalMode.toLowerCase()).toBe('wal');
 
@@ -157,7 +157,7 @@ describe('@family-orca/core — Zero-Leakage ACL, Handoffs, Needs You, Bot Loade
     const repo = new PolicyRepository(db);
     repo.seedDefaults();
 
-    const tmp = createTempDir('family-orca-handoff-');
+    const tmp = createTempDir('family-os-handoff-');
     const loader = new BotWorkspaceLoader({ botsDir: path.join(tmp, 'bots') });
     loader.seedStarterBots(TEMPLATES_DIR);
     const bots = loader.getManifestMap();
@@ -206,7 +206,7 @@ describe('@family-orca/core — Zero-Leakage ACL, Handoffs, Needs You, Bot Loade
     const repo = new PolicyRepository(db);
     repo.seedDefaults();
 
-    const tmp = createTempDir('family-orca-items-');
+    const tmp = createTempDir('family-os-items-');
     const loader = new BotWorkspaceLoader({ botsDir: path.join(tmp, 'bots') });
     loader.seedStarterBots(TEMPLATES_DIR);
     const bots = loader.getManifestMap();
@@ -308,8 +308,8 @@ describe('@family-orca/core — Zero-Leakage ACL, Handoffs, Needs You, Bot Loade
   });
 
   it('starts the embedded HTTP Hub server and enforces space ACLs over HTTP', async () => {
-    const tmp = createTempDir('family-orca-hub-');
-    const hub = new FamilyOrcaHub({
+    const tmp = createTempDir('family-os-hub-');
+    const hub = new FamilyOsHub({
       dataDir: tmp,
       templatesDir: TEMPLATES_DIR,
       host: '127.0.0.1',

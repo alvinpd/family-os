@@ -96,7 +96,7 @@ impl HubProcessState {
     pub fn ensure_started(&self) -> HubStatus {
         if self.is_port_reachable() {
             if let Ok(mut msg) = self.last_message.lock() {
-                *msg = "Connected to running local @family-orca/core hub".to_string();
+                *msg = "Connected to running local @family-os/core hub".to_string();
             }
             return self.status();
         }
@@ -104,13 +104,13 @@ impl HubProcessState {
         if let Some(daemon_path) = resolve_core_daemon_path() {
             let mut cmd = Command::new("node");
             cmd.arg(&daemon_path)
-                .env("FAMILY_ORCA_HOST", &self.host)
-                .env("FAMILY_ORCA_PORT", self.port.to_string())
+                .env("FAMILY_OS_HOST", &self.host)
+                .env("FAMILY_OS_PORT", self.port.to_string())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
 
             if let Some(templates_dir) = resolve_templates_dir() {
-                cmd.env("FAMILY_ORCA_TEMPLATES_DIR", templates_dir);
+                cmd.env("FAMILY_OS_TEMPLATES_DIR", templates_dir);
             }
 
             match cmd.spawn() {
@@ -203,16 +203,16 @@ pub fn run() {
             let initial_status = hub_state.ensure_started();
 
             // System Tray / Menu Bar stub keeping the local hub alive in host mode
-            let open_item = MenuItem::with_id(app, "open", "Open Family Orca", true, None::<&str>)?;
+            let open_item = MenuItem::with_id(app, "open", "Open Family OS", true, None::<&str>)?;
             let status_label = format!("Hub: {}:{}", initial_status.host, initial_status.port);
             let status_item = MenuItem::with_id(app, "status", status_label, false, None::<&str>)?;
             let quit_item =
-                MenuItem::with_id(app, "quit", "Quit Family Orca Hub", true, None::<&str>)?;
+                MenuItem::with_id(app, "quit", "Quit Family OS Hub", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open_item, &status_item, &quit_item])?;
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("Family Orca — Desktop Family Hub")
+                .tooltip("Family OS — Desktop Family Hub")
                 .on_menu_event(|app_handle, event| match event.id.as_ref() {
                     "open" => {
                         if let Some(window) = app_handle.get_webview_window("main") {
@@ -261,7 +261,7 @@ pub fn run() {
             stop_managed_hub
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Family Orca Tauri desktop app");
+        .expect("error while running Family OS Tauri desktop app");
 }
 
 #[cfg(test)]

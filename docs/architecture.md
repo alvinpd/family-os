@@ -1,12 +1,12 @@
-# Family Orca — Architecture & Security Invariants
+# Family OS — Architecture & Security Invariants
 
 ## 1. All-in-One Desktop Hub Architecture (Tauri v2)
 
-Family Orca eliminates self-hosting complexity by shipping a single lightweight native **Tauri v2** desktop application for **Windows (NSIS / MSI)** and **macOS (DMG / .app)** that manages the local `@family-orca/core` household hub.
+Family OS eliminates self-hosting complexity by shipping a single lightweight native **Tauri v2** desktop application for **Windows (NSIS / MSI)** and **macOS (DMG / .app)** that manages the local `@family-os/core` household hub.
 
 ```text
 ┌────────────────────────────────────────────────────────────────────┐
-│                  Family Orca Desktop App (Tauri v2)                │
+│                   Family OS Desktop App (Tauri v2)                 │
 │                                                                    │
 │  ┌──────────────────────────────┐   ┌────────────────────────────┐ │
 │  │  React + Vite UI (WebView)   │   │  Rust Shell (src-tauri/)   │ │
@@ -19,20 +19,20 @@ Family Orca eliminates self-hosting complexity by shipping a single lightweight 
                   │ HTTP + WebSocket (127.0.0.1)    │ Managed process
                   ▼                                 ▼
          ┌───────────────────────────────────────────────────┐
-         │              @family-orca/core (Local Hub)        │
+         │               @family-os/core (Local Hub)         │
          │  • PolicyRepository (EffectiveSpaces ACL)         │
-         │  • SQLite WAL (node:sqlite, ~/.family-orca/)      │
+         │  • SQLite WAL (node:sqlite, ~/.family-os/)        │
          │  • BotWorkspaceLoader (bot.yaml/SOUL.md/MEMORY.md)│
          │  • Local HTTP + WS Hub (127.0.0.1 / optional LAN) │
          └───────────────────────────────────────────────────┘
 ```
 
 ### Runtime Modes
-1. **Host Mode (Primary Windows PC or Mac)**: Runs the Tauri v2 desktop UI alongside the managed `@family-orca/core` local hub process. Stays alive in the **Windows System Tray / macOS Menu Bar** when the window closes and stores all state in `~/.family-orca/`.
+1. **Host Mode (Primary Windows PC or Mac)**: Runs the Tauri v2 desktop UI alongside the managed `@family-os/core` local hub process. Stays alive in the **Windows System Tray / macOS Menu Bar** when the window closes and stores all state in `~/.family-os/`.
 2. **Client Mode (Phase 2)**: Other household laptops connect via QR pairing; phones install the built-in Mobile PWA over LAN or Tailscale HTTPS; kitchen tablets lock into Kiosk mode (`family:shared` only).
 
 ### Embedded Storage Choice (`node:sqlite`)
-Family Orca uses Node's built-in `node:sqlite` (`DatabaseSync`) with **WAL mode** (`PRAGMA journal_mode = WAL`) behind a clean adapter interface. This gives zero-dependency, single-file durability (`~/.family-orca/household.db`) across Windows and macOS without `node-gyp` / native C++ rebuild fragility.
+Family OS uses Node's built-in `node:sqlite` (`DatabaseSync`) with **WAL mode** (`PRAGMA journal_mode = WAL`) behind a clean adapter interface. This gives zero-dependency, single-file durability (`~/.family-os/household.db`) across Windows and macOS without `node-gyp` / native C++ rebuild fragility.
 
 ---
 
@@ -80,7 +80,7 @@ EffectiveSpaces = BotClearance ∩ MemberPermissions ∩ ActiveChatSpace
 
 ## 3. Starter Family Bots (`templates/bots/`)
 
-Each bot is stored as transparent, inspectable files in `~/.family-orca/bots/<bot-id>/` (`bot.yaml`, `SOUL.md`, `MEMORY.md`, `skills/`):
+Each bot is stored as transparent, inspectable files in `~/.family-os/bots/<bot-id>/` (`bot.yaml`, `SOUL.md`, `MEMORY.md`, `skills/`):
 
 | Bot ID | Max Clearance | Allowed Members | Key Guardrails |
 | :--- | :--- | :--- | :--- |

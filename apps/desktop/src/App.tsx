@@ -5,7 +5,7 @@ import type {
   HouseholdItem,
   MemoryEntry,
   SpaceId,
-} from '@family-orca/shared';
+} from '@family-os/shared';
 import { hubClient, type HubBootstrapState } from './api/hubClient';
 import { TopBar } from './components/TopBar';
 import { LeftRail, type NavSection } from './components/LeftRail';
@@ -51,8 +51,8 @@ export const App: React.FC = () => {
     } catch (err) {
       setError(
         err instanceof Error
-          ? `Could not connect to local @family-orca/core hub (${err.message}). Start it with \`corepack pnpm hub\`.`
-          : 'Could not connect to local @family-orca/core hub.'
+          ? `Could not connect to local @family-os/core hub (${err.message}). Start it with \`corepack pnpm hub\`.`
+          : 'Could not connect to local @family-os/core hub.'
       );
     }
   }, []);
@@ -208,7 +208,7 @@ export const App: React.FC = () => {
     return (
       <div className="flex h-screen flex-col items-center justify-center gap-3 bg-slate-950 p-6 text-center">
         <div className="max-w-lg rounded-2xl border border-amber-500/30 bg-amber-500/10 p-5 text-xs text-amber-200">
-          <div className="text-sm font-semibold text-amber-100">Waiting for Local Family Orca Hub</div>
+          <div className="text-sm font-semibold text-amber-100">Waiting for Local Family OS Hub</div>
           <p className="mt-2 leading-relaxed">{error}</p>
           <button
             type="button"
@@ -225,7 +225,7 @@ export const App: React.FC = () => {
   if (!bootstrap || !activeMember) {
     return (
       <div className="flex h-screen items-center justify-center bg-slate-950 text-xs text-slate-400">
-        Connecting to embedded Family Orca Hub…
+        Connecting to embedded Family OS Hub…
       </div>
     );
   }

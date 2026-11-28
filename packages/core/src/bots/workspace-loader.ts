@@ -6,11 +6,11 @@ import {
   BotManifestSchema,
   type BotManifest,
   type BotWorkspace,
-} from '@family-orca/shared';
+} from '@family-os/shared';
 
 export interface BotWorkspaceLoaderOptions {
   /**
-   * Directory holding bot folders (defaults to `~/.family-orca/bots`).
+   * Directory holding bot folders (defaults to `~/.family-os/bots`).
    */
   botsDir?: string;
 }
@@ -26,7 +26,7 @@ export class BotWorkspaceLoader {
   public readonly botsDir: string;
 
   constructor(options: BotWorkspaceLoaderOptions = {}) {
-    this.botsDir = options.botsDir ?? path.join(os.homedir(), '.family-orca', 'bots');
+    this.botsDir = options.botsDir ?? path.join(os.homedir(), '.family-os', 'bots');
   }
 
   /**

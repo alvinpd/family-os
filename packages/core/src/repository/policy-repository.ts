@@ -23,7 +23,7 @@ import {
   type PolicyDecision,
   type Space,
   type SpaceId,
-} from '@family-orca/shared';
+} from '@family-os/shared';
 import type { SqliteAdapter } from '../db/sqlite.js';
 
 export class AccessDeniedError extends Error {

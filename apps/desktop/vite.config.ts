@@ -17,7 +17,7 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': path.resolve(__dirname, 'src'),
-      '@family-orca/shared': path.resolve(__dirname, '../../packages/shared/src/index.ts'),
+      '@family-os/shared': path.resolve(__dirname, '../../packages/shared/src/index.ts'),
     },
   },
   build: {

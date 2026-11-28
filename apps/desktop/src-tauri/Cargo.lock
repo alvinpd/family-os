@@ -738,7 +738,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "family-orca-desktop"
+name = "family-os-desktop"
 version = "0.1.0"
 dependencies = [
  "serde",

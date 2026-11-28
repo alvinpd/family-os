@@ -10,7 +10,7 @@ target/
 *.tsbuildinfo
 
 # Local runtime state & databases
-.family-orca/
+.family-os/
 *.db
 *.db-wal
 *.db-shm

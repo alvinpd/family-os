@@ -1,19 +1,19 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Family Orca",
+  "productName": "Family OS",
   "version": "0.1.0",
-  "identifier": "com.familyorca.desktop",
+  "identifier": "com.familyos.desktop",
   "build": {
-    "beforeDevCommand": "corepack pnpm --filter @family-orca/desktop dev",
+    "beforeDevCommand": "corepack pnpm --filter @family-os/desktop dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "corepack pnpm --filter @family-orca/shared build && corepack pnpm --filter @family-orca/core build && corepack pnpm --filter @family-orca/desktop build",
+    "beforeBuildCommand": "corepack pnpm --filter @family-os/shared build && corepack pnpm --filter @family-os/core build && corepack pnpm --filter @family-os/desktop build",
     "frontendDist": "../dist"
   },
   "app": {
     "windows": [
       {
         "label": "main",
-        "title": "Family Orca — Household AI Hub",
+        "title": "Family OS — Household AI Hub",
         "width": 1360,
         "height": 860,
         "minWidth": 1024,

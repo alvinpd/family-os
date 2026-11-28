@@ -1,13 +1,13 @@
-# Family Orca
+# Family OS
 
-**Family Orca** is an all-in-one desktop Family OS hub powered by **Tauri v2 + Vite + React + TypeScript + pnpm workspaces** alongside an embedded local `@family-orca/core` Node engine.
+**Family OS** is an all-in-one desktop household hub powered by **Tauri v2 + Vite + React + TypeScript + pnpm workspaces** alongside an embedded local `@family-os/core` Node engine.
 
 Install one lightweight native desktop app on a **Windows** (NSIS/MSI) or **macOS** (DMG/app) home computer to run the embedded SQLite WAL database, multi-bot workspace engine, 4-layer zero-leakage access controls, and local HTTP/WebSocket hub—no Ubuntu server, no Docker, and no external Postgres/Redis required.
 
 ## Workspace Layout
 
 ```text
-family-orca/
+family-os/
 ├── package.json              # Root pnpm workspace scripts
 ├── pnpm-workspace.yaml
 ├── tsconfig.base.json
@@ -52,7 +52,7 @@ corepack pnpm cargo:test
 corepack pnpm dev
 ```
 
-You can also run the local `@family-orca/core` HTTP/WS hub standalone alongside the Vite frontend:
+You can also run the local `@family-os/core` HTTP/WS hub standalone alongside the Vite frontend:
 
 ```bash
 corepack pnpm hub
@@ -77,6 +77,6 @@ corepack pnpm package:desktop
   - **T1**: Reversible Write + 1-Tap Undo
   - **T2**: Parent `Needs You` Approval Card (`parents:either` or `member:<id>`)
   - **T3**: Biometric/PIN + Dual-Parent Confirmation (`parents:both`) for smart locks or financial actions
-- **Portable Data Folder**: Household data (`household.db`, `bots/*/bot.yaml`, `SOUL.md`, `MEMORY.md`) lives in `~/.family-orca/`.
+- **Portable Data Folder**: Household data (`household.db`, `bots/*/bot.yaml`, `SOUL.md`, `MEMORY.md`) lives in `~/.family-os/`.
 
 See [docs/architecture.md](docs/architecture.md) for the complete system design.

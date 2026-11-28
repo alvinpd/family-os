@@ -6,7 +6,7 @@ import type {
   FamilyMember,
   MemoryEntry,
   SpaceId,
-} from '@family-orca/shared';
+} from '@family-os/shared';
 
 interface BotWorkspacePanelProps {
   member: FamilyMember;

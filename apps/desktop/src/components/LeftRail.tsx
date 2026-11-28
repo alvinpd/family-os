@@ -8,7 +8,7 @@ import {
   Plug,
   Zap,
 } from 'lucide-react';
-import type { Space, SpaceId } from '@family-orca/shared';
+import type { Space, SpaceId } from '@family-os/shared';
 import type { BotRosterEntry } from '../api/hubClient';
 
 export type NavSection = 'bot' | 'items' | 'connectors' | 'automations';

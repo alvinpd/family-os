@@ -1,5 +1,5 @@
 {
-  "name": "family-orca",
+  "name": "family-os",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -9,16 +9,16 @@
     "node": ">=22.14.0"
   },
   "scripts": {
-    "dev": "corepack pnpm --filter @family-orca/desktop tauri:dev",
-    "dev:web": "corepack pnpm --filter @family-orca/desktop dev",
-    "hub": "corepack pnpm --filter @family-orca/core hub",
-    "build": "corepack pnpm --filter @family-orca/shared build && corepack pnpm --filter @family-orca/core build && corepack pnpm --filter @family-orca/desktop build",
-    "typecheck": "corepack pnpm --filter @family-orca/shared build && corepack pnpm --filter @family-orca/core build && corepack pnpm -r typecheck",
+    "dev": "corepack pnpm --filter @family-os/desktop tauri:dev",
+    "dev:web": "corepack pnpm --filter @family-os/desktop dev",
+    "hub": "corepack pnpm --filter @family-os/core hub",
+    "build": "corepack pnpm --filter @family-os/shared build && corepack pnpm --filter @family-os/core build && corepack pnpm --filter @family-os/desktop build",
+    "typecheck": "corepack pnpm --filter @family-os/shared build && corepack pnpm --filter @family-os/core build && corepack pnpm -r typecheck",
     "test": "vitest run",
     "test:watch": "vitest",
-    "cargo:check": "corepack pnpm --filter @family-orca/desktop cargo:check",
-    "cargo:test": "corepack pnpm --filter @family-orca/desktop cargo:test",
-    "package:desktop": "corepack pnpm --filter @family-orca/desktop tauri:build"
+    "cargo:check": "corepack pnpm --filter @family-os/desktop cargo:check",
+    "cargo:test": "corepack pnpm --filter @family-os/desktop cargo:test",
+    "package:desktop": "corepack pnpm --filter @family-os/desktop tauri:build"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

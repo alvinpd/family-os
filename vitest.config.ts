@@ -7,8 +7,8 @@ const rootDir = path.dirname(fileURLToPath(import.meta.url));
 export default defineConfig({
   resolve: {
     alias: {
-      '@family-orca/shared': path.resolve(rootDir, 'packages/shared/src/index.ts'),
-      '@family-orca/core': path.resolve(rootDir, 'packages/core/src/index.ts'),
+      '@family-os/shared': path.resolve(rootDir, 'packages/shared/src/index.ts'),
+      '@family-os/core': path.resolve(rootDir, 'packages/core/src/index.ts'),
     },
   },
   test: {

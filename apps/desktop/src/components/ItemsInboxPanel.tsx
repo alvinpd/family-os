@@ -7,7 +7,7 @@ import {
   Lock,
   ShieldAlert,
 } from 'lucide-react';
-import type { FamilyMember, HouseholdItem, SpaceId } from '@family-orca/shared';
+import type { FamilyMember, HouseholdItem, SpaceId } from '@family-os/shared';
 
 interface ItemsInboxPanelProps {
   member: FamilyMember;

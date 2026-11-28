@@ -1,12 +1,12 @@
 [package]
-name = "family-orca-desktop"
+name = "family-os-desktop"
 version = "0.1.0"
-description = "Family Orca — All-in-One Desktop Family Hub (Tauri v2)"
-authors = ["Family Orca"]
+description = "Family OS — All-in-One Desktop Family Hub (Tauri v2)"
+authors = ["Family OS"]
 edition = "2021"
 
 [lib]
-name = "family_orca_desktop_lib"
+name = "family_os_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

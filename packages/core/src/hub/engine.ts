@@ -8,13 +8,13 @@ import {
   type ChatMessage,
   type FamilyMember,
   type SpaceId,
-} from '@family-orca/shared';
+} from '@family-os/shared';
 import { HouseholdDatabase } from '../db/sqlite.js';
 import { PolicyRepository } from '../repository/policy-repository.js';
 import { BotWorkspaceLoader } from '../bots/workspace-loader.js';
 import { HubServer } from './server.js';
 
-export interface FamilyOrcaHubOptions {
+export interface FamilyOsHubOptions {
   dataDir?: string;
   dbPath?: string;
   templatesDir?: string;
@@ -24,18 +24,18 @@ export interface FamilyOrcaHubOptions {
 }
 
 /**
- * All-in-one embedded hub engine instantiated by Electron's main process
+ * All-in-one embedded hub engine launched by the Tauri desktop shell
  * (or directly in tests / CLI).
  */
-export class FamilyOrcaHub {
+export class FamilyOsHub {
   public readonly dataDir: string;
   public readonly db: HouseholdDatabase;
   public readonly repository: PolicyRepository;
   public readonly botLoader: BotWorkspaceLoader;
   public readonly server: HubServer;
 
-  constructor(options: FamilyOrcaHubOptions = {}) {
-    this.dataDir = options.dataDir ?? path.join(os.homedir(), '.family-orca');
+  constructor(options: FamilyOsHubOptions = {}) {
+    this.dataDir = options.dataDir ?? path.join(os.homedir(), '.family-os');
     const dbPath = options.dbPath ?? path.join(this.dataDir, 'household.db');
 
     this.db = new HouseholdDatabase(dbPath);
@@ -234,7 +234,7 @@ export class FamilyOrcaHub {
       senderType: 'bot',
       senderId: scheduler.id,
       content:
-        'Welcome to Family Orca! Ask me about this week’s pickups or conflicts—parents’ work calendars stay strictly attenuated to free/busy blocks.',
+        'Welcome to Family OS! Ask me about this week’s pickups or conflicts—parents’ work calendars stay strictly attenuated to free/busy blocks.',
     });
     this.repository.addMessage(parentsCtx, {
       senderType: 'bot',

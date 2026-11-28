@@ -9,7 +9,7 @@ import {
   type BotManifest,
   type FamilyMember,
   type SpaceId,
-} from '@family-orca/shared';
+} from '@family-os/shared';
 import type { BotWorkspaceLoader } from '../bots/workspace-loader.js';
 import {
   AccessDeniedError,
@@ -144,7 +144,7 @@ export class HubServer {
       if (method === 'GET' && pathname === '/api/health') {
         return this.sendJson(res, 200, {
           status: 'ok',
-          service: 'family-orca-hub',
+          service: 'family-os-hub',
           version: '0.1.0',
           uptimeMs: Date.now() - this.startedAt,
           host: this.host,

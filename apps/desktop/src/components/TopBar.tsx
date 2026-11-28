@@ -1,6 +1,6 @@
 import React from 'react';
 import { Lock, ShieldCheck, Radio } from 'lucide-react';
-import type { FamilyMember, SpaceId } from '@family-orca/shared';
+import type { FamilyMember, SpaceId } from '@family-os/shared';
 
 interface TopBarProps {
   members: Array<FamilyMember & { effectivePermittedSpaces: SpaceId[] }>;
@@ -37,7 +37,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             FO
           </div>
           <div>
-            <div className="text-sm font-semibold leading-tight text-slate-100">Family Orca</div>
+            <div className="text-sm font-semibold leading-tight text-slate-100">Family OS</div>
             <div className="text-[11px] leading-tight text-slate-400">{runtimeLabel}</div>
           </div>
         </div>

@@ -2,5 +2,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    family_orca_desktop_lib::run()
+    family_os_desktop_lib::run()
 }

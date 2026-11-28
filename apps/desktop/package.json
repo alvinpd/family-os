@@ -1,9 +1,9 @@
 {
-  "name": "@family-orca/desktop",
+  "name": "@family-os/desktop",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Family Orca Tauri v2 + React + TypeScript desktop hub application for Windows and macOS",
+  "description": "Family OS Tauri v2 + React + TypeScript desktop hub application for Windows and macOS",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
@@ -16,7 +16,7 @@
     "cargo:test": "cargo test --manifest-path src-tauri/Cargo.toml"
   },
   "dependencies": {
-    "@family-orca/shared": "workspace:*",
+    "@family-os/shared": "workspace:*",
     "@tauri-apps/api": "^2.13.0",
     "lucide-react": "^1.83.0",
     "react": "^19.3.1",

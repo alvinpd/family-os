@@ -8,7 +8,7 @@ import type {
   MemoryEntry,
   Space,
   SpaceId,
-} from '@family-orca/shared';
+} from '@family-os/shared';
 
 export interface TauriHubStatus {
   running: boolean;

@@ -1,5 +1,5 @@
 {
-  "name": "@family-orca/core",
+  "name": "@family-os/core",
   "version": "0.1.0",
   "type": "module",
   "main": "./dist/index.js",
@@ -16,7 +16,7 @@
     "hub": "tsc -p tsconfig.json && node dist/hub/daemon.js"
   },
   "dependencies": {
-    "@family-orca/shared": "workspace:*",
+    "@family-os/shared": "workspace:*",
     "ws": "^8.18.2",
     "yaml": "^2.7.1"
   },

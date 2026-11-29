@@ -3,6 +3,7 @@ import type {
   Artifact,
   ArtifactUpdateSummary,
   BotWorkspace,
+  CalendarUpdateSummary,
   ChatMessage,
   ChildLimits,
   Chore,
@@ -28,6 +29,7 @@ import { TopBar } from './components/TopBar';
 import { LeftRail, type NavSection } from './components/LeftRail';
 import { ArtifactsPanel } from './components/ArtifactsPanel';
 import { BotWorkspacePanel } from './components/BotWorkspacePanel';
+import { CalendarPanel } from './components/CalendarPanel';
 import { ItemsInboxPanel } from './components/ItemsInboxPanel';
 import { SettingsPairingPanel } from './components/SettingsPairingPanel';
 import { MobilePwaView, PairingClaimScreen } from './components/MobilePwaView';
@@ -80,6 +82,12 @@ export const App: React.FC = () => {
   const [messageArtifactUpdates, setMessageArtifactUpdates] = useState<
     Record<string, ArtifactUpdateSummary[]>
   >({});
+  const [messageCalendarUpdates, setMessageCalendarUpdates] = useState<
+    Record<string, CalendarUpdateSummary[]>
+  >({});
+  const [todayEventCount, setTodayEventCount] = useState(0);
+  const [calendarRefreshSignal, setCalendarRefreshSignal] = useState(0);
+  const [focusedCalendarEventId, setFocusedCalendarEventId] = useState<string | null>(null);
   const [openSuggestionsCount, setOpenSuggestionsCount] = useState(0);
   const [undoableActions, setUndoableActions] = useState<UndoableActionRef[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
@@ -183,6 +191,43 @@ export const App: React.FC = () => {
     [bootstrap?.activeMemberId]
   );
 
+  const refreshTodayCalendarCount = useCallback(
+    async (memberIdOverride?: string) => {
+      const targetMemberId = memberIdOverride ?? bootstrap?.activeMemberId;
+      if (!targetMemberId) return;
+      try {
+        const now = new Date();
+        const from = new Date(
+          now.getFullYear(),
+          now.getMonth(),
+          now.getDate(),
+          0,
+          0,
+          0,
+          0
+        ).toISOString();
+        const to = new Date(
+          now.getFullYear(),
+          now.getMonth(),
+          now.getDate(),
+          23,
+          59,
+          59,
+          999
+        ).toISOString();
+        const res = await hubClient.listCalendarEvents(targetMemberId, {
+          from,
+          to,
+          includeWorkFreeBusy: false,
+        });
+        setTodayEventCount(res.events.length);
+      } catch {
+        setTodayEventCount(0);
+      }
+    },
+    [bootstrap?.activeMemberId]
+  );
+
   const loadSpaceData = useCallback(async () => {
     if (!bootstrap || !activeMember) return;
     const { activeMemberId, activeSpaceId } = bootstrap;
@@ -203,6 +248,7 @@ export const App: React.FC = () => {
     }
 
     void refreshArtifacts(activeMemberId);
+    void refreshTodayCalendarCount(activeMemberId);
 
     if (activeMember.role === 'child') {
       try {
@@ -274,7 +320,7 @@ export const App: React.FC = () => {
       setMessages([]);
       setMemories([]);
     }
-  }, [bootstrap, activeMember, activeBotId, forceKiosk, refreshArtifacts]);
+  }, [bootstrap, activeMember, activeBotId, forceKiosk, refreshArtifacts, refreshTodayCalendarCount]);
 
   useEffect(() => {
     void loadSpaceData();
@@ -341,6 +387,14 @@ export const App: React.FC = () => {
           }
           return;
         }
+        if (event.type === 'calendar.updated') {
+          setCalendarRefreshSignal((n) => n + 1);
+          void refreshTodayCalendarCount(bootstrap.activeMemberId);
+          if (activeMember?.role === 'kiosk' || activeMember?.role === 'child' || forceKiosk) {
+            void loadSpaceData();
+          }
+          return;
+        }
         if (event.spaceId && event.spaceId !== bootstrap.activeSpaceId) return;
 
         if (event.type === 'chat.message') {
@@ -350,15 +404,26 @@ export const App: React.FC = () => {
             botReply?: ChatMessage;
             message?: ChatMessage;
             artifactUpdates?: ArtifactUpdateSummary[];
+            calendarUpdates?: CalendarUpdateSummary[];
           };
           if (payload.artifactUpdates?.length) {
             void refreshArtifacts(bootstrap.activeMemberId);
+          }
+          if (payload.calendarUpdates?.length) {
+            setCalendarRefreshSignal((n) => n + 1);
+            void refreshTodayCalendarCount(bootstrap.activeMemberId);
           }
           if (payload.botId && payload.botId !== activeBotId) return;
           if (payload.botReply?.id && payload.artifactUpdates?.length) {
             setMessageArtifactUpdates((prev) => ({
               ...prev,
               [payload.botReply!.id]: payload.artifactUpdates!,
+            }));
+          }
+          if (payload.botReply?.id && payload.calendarUpdates?.length) {
+            setMessageCalendarUpdates((prev) => ({
+              ...prev,
+              [payload.botReply!.id]: payload.calendarUpdates!,
             }));
           }
           setMessages((prev) => {
@@ -389,7 +454,16 @@ export const App: React.FC = () => {
     });
 
     return disconnect;
-  }, [bootstrap, activeBotId, activeMember?.role, forceKiosk, loadSpaceData, loadBootstrap, refreshArtifacts]);
+  }, [
+    bootstrap,
+    activeBotId,
+    activeMember?.role,
+    forceKiosk,
+    loadSpaceData,
+    loadBootstrap,
+    refreshArtifacts,
+    refreshTodayCalendarCount,
+  ]);
 
   const handleClaimPairing = async (code: string, deviceLabel?: string) => {
     await hubClient.claimPairingInvite(code, deviceLabel);
@@ -493,6 +567,14 @@ export const App: React.FC = () => {
       }));
       void refreshArtifacts();
     }
+    if (res.calendarUpdates?.length) {
+      setMessageCalendarUpdates((prev) => ({
+        ...prev,
+        [res.botReply.id]: res.calendarUpdates!,
+      }));
+      setCalendarRefreshSignal((n) => n + 1);
+      void refreshTodayCalendarCount();
+    }
     if (res.createdItems?.length || res.createdMemories?.length) {
       void loadSpaceData();
     }
@@ -504,13 +586,22 @@ export const App: React.FC = () => {
     setUndoableActions((prev) =>
       prev.map((u) => (u.auditId === auditId ? { ...u, undone: true } : u))
     );
+    setCalendarRefreshSignal((n) => n + 1);
     void refreshArtifacts();
+    void refreshTodayCalendarCount();
     void loadSpaceData();
   };
 
   const handleOpenArtifact = useCallback((artifactId: string) => {
     setSelectedArtifactId(artifactId);
     setActiveSection('artifacts');
+  }, []);
+
+  const handleOpenCalendar = useCallback((eventId?: string) => {
+    if (eventId) {
+      setFocusedCalendarEventId(eventId);
+    }
+    setActiveSection('calendar');
   }, []);
 
   const handleAddMemory = async (title: string, content: string) => {
@@ -600,6 +691,7 @@ export const App: React.FC = () => {
     return (
       <MobilePwaView
         member={activeMember}
+        members={bootstrap.members}
         pairedDeviceLabel={bootstrap.pairedDevice?.deviceLabel ?? null}
         wsConnected={wsConnected}
         permittedSpaces={permittedSpaces}
@@ -611,16 +703,22 @@ export const App: React.FC = () => {
         artifacts={artifacts}
         selectedArtifactId={selectedArtifactId}
         uncheckedGroceryCount={uncheckedGroceryCount}
+        todayEventCount={todayEventCount}
+        calendarRefreshSignal={calendarRefreshSignal}
+        focusedCalendarEventId={focusedCalendarEventId}
         messages={messages}
         memories={memories}
         undoableActions={undoableActions}
         messageArtifactUpdates={messageArtifactUpdates}
+        messageCalendarUpdates={messageCalendarUpdates}
         aclNotice={aclNotice}
         canSwitchToDesktop={!isPairedMobile && !isNarrowViewport}
         onSelectSpace={handleSelectSpace}
         onSelectBot={handleSelectBot}
         onSelectArtifact={setSelectedArtifactId}
         onRefreshArtifacts={refreshArtifacts}
+        onFocusedCalendarEventHandled={() => setFocusedCalendarEventId(null)}
+        onSelectCalendarEvent={(eventId) => setFocusedCalendarEventId(eventId)}
         onSendMessage={handleSendMessage}
         onAddMemory={handleAddMemory}
         onApproveAsk={handleApproveAsk}
@@ -761,6 +859,7 @@ export const App: React.FC = () => {
           activeBotId={activeBotId}
           activeSection={activeSection}
           needsYouCount={needsYouCount}
+          todayEventCount={todayEventCount}
           uncheckedGroceryCount={uncheckedGroceryCount}
           openSuggestionsCount={openSuggestionsCount}
           onSelectSpace={handleSelectSpace}
@@ -778,11 +877,13 @@ export const App: React.FC = () => {
               memories={memories}
               undoableActions={undoableActions}
               messageArtifactUpdates={messageArtifactUpdates}
+              messageCalendarUpdates={messageCalendarUpdates}
               aclNotice={aclNotice}
               onSendMessage={handleSendMessage}
               onAddMemory={handleAddMemory}
               onUndoAction={handleUndoAction}
               onOpenArtifact={handleOpenArtifact}
+              onOpenCalendar={handleOpenCalendar}
             />
           )}
 
@@ -793,6 +894,19 @@ export const App: React.FC = () => {
               items={items}
               hasConfiguredPin={Boolean(activeMember.hasPin)}
               onApproveAsk={handleApproveAsk}
+            />
+          )}
+
+          {activeSection === 'calendar' && (
+            <CalendarPanel
+              member={activeMember}
+              members={bootstrap.members}
+              permittedSpaces={permittedSpaces}
+              activeSpaceId={bootstrap.activeSpaceId}
+              refreshSignal={calendarRefreshSignal}
+              focusedEventId={focusedCalendarEventId}
+              onFocusedEventHandled={() => setFocusedCalendarEventId(null)}
+              onUndoAction={handleUndoAction}
             />
           )}
 

@@ -17,6 +17,9 @@ import {
   type AuditLogEntry,
   type BotManifest,
   type BotUsageSummary,
+  type CalendarEvent,
+  type CalendarEventCategory,
+  type CalendarEventSource,
   type ChatMessage,
   type ChecklistItem,
   type FamilyMember,
@@ -99,6 +102,38 @@ export interface ArtifactItemPatch {
   text?: string;
   quantity?: string | null;
   category?: string | null;
+}
+
+export interface CreateCalendarEventInput {
+  title: string;
+  description?: string;
+  location?: string;
+  startAt: string;
+  endAt: string;
+  allDay?: boolean;
+  memberIds?: string[];
+  category?: CalendarEventCategory;
+  source?: CalendarEventSource;
+  attenuated?: boolean;
+}
+
+export interface UpdateCalendarEventPatch {
+  spaceId?: SpaceId;
+  title?: string;
+  description?: string | null;
+  location?: string | null;
+  startAt?: string;
+  endAt?: string;
+  allDay?: boolean;
+  memberIds?: string[];
+  category?: CalendarEventCategory;
+}
+
+export interface CalendarEventFilter {
+  from?: string;
+  to?: string;
+  memberId?: string;
+  category?: CalendarEventCategory;
 }
 
 interface MemberRow {
@@ -206,6 +241,25 @@ interface ArtifactRow {
   version: number;
   updated_by_member_id: string;
   updated_by_bot_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface CalendarEventRow {
+  id: string;
+  space_id: SpaceId;
+  title: string;
+  description: string | null;
+  location: string | null;
+  start_at: string;
+  end_at: string;
+  all_day: number;
+  member_ids_json: string;
+  category: CalendarEventCategory;
+  source: CalendarEventSource;
+  attenuated: number;
+  created_by_member_id: string;
+  created_by_bot_id: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -1453,6 +1507,413 @@ export class PolicyRepository {
   }
 
   // ---------------------------------------------------------------------------
+  // Space-Scoped Shared Family Calendar (Bot/AccessContext + Member REST CRUD)
+  // ---------------------------------------------------------------------------
+
+  listCalendarEvents(ctx: AccessContext, filter?: CalendarEventFilter): CalendarEvent[] {
+    const effective = this.requireEffectiveSpaces(ctx, 'calendar:list');
+    return this.queryCalendarEvents(effective, filter);
+  }
+
+  getCalendarEvent(ctx: AccessContext, eventId: string): CalendarEvent | null {
+    const effective = this.requireEffectiveSpaces(ctx, 'calendar:get');
+    const { placeholders, params } = this.buildInClause(effective);
+    const row = this.db.get<CalendarEventRow>(
+      `SELECT * FROM calendar_events WHERE id = ? AND space_id IN (${placeholders})`,
+      [eventId, ...params]
+    );
+    return row ? this.mapCalendarEventRow(row) : null;
+  }
+
+  createCalendarEvent(ctx: AccessContext, input: CreateCalendarEventInput): CalendarEvent {
+    return this.createCalendarEventWithAudit(ctx, input).event;
+  }
+
+  createCalendarEventWithAudit(
+    ctx: AccessContext,
+    input: CreateCalendarEventInput
+  ): { event: CalendarEvent; auditEntry: AuditLogEntry } {
+    const effective = this.requireEffectiveSpaces(ctx, 'calendar:create');
+    const targetSpace = effective[0]!;
+    return this.createCalendarEventInternal({
+      spaceId: targetSpace,
+      input,
+      actorMemberId: ctx.member.id,
+      botId: ctx.bot.id,
+      defaultSource: input.source ?? 'scheduler_bot',
+    });
+  }
+
+  updateCalendarEventWithAudit(
+    ctx: AccessContext,
+    eventId: string,
+    patch: UpdateCalendarEventPatch
+  ): { event: CalendarEvent; auditEntry: AuditLogEntry } {
+    this.requireEffectiveSpaces(ctx, 'calendar:update');
+    const current = this.getCalendarEvent(ctx, eventId);
+    if (!current) {
+      throw new NotFoundError(
+        `Calendar event "${eventId}" not found in active space "${ctx.activeSpace}".`
+      );
+    }
+    if (patch.spaceId && patch.spaceId !== current.spaceId) {
+      this.requireEffectiveSpaces(
+        { member: ctx.member, bot: ctx.bot, activeSpace: patch.spaceId },
+        'calendar:update'
+      );
+    }
+    return this.updateCalendarEventInternal(current, patch, {
+      actorMemberId: ctx.member.id,
+      botId: ctx.bot.id,
+    });
+  }
+
+  deleteCalendarEventWithAudit(
+    ctx: AccessContext,
+    eventId: string
+  ): { deleted: true; event: CalendarEvent; auditEntry: AuditLogEntry } {
+    this.requireEffectiveSpaces(ctx, 'calendar:delete');
+    const current = this.getCalendarEvent(ctx, eventId);
+    if (!current) {
+      throw new NotFoundError(
+        `Calendar event "${eventId}" not found in active space "${ctx.activeSpace}".`
+      );
+    }
+    return this.deleteCalendarEventInternal(current, {
+      actorMemberId: ctx.member.id,
+      botId: ctx.bot.id,
+    });
+  }
+
+  listCalendarEventsForMember(
+    member: FamilyMember,
+    filter?: CalendarEventFilter & { spaceId?: SpaceId }
+  ): CalendarEvent[] {
+    const permitted = resolveMemberPermittedSpaces(member);
+    if (filter?.spaceId) {
+      this.requireMemberSpaceAccess(member, filter.spaceId, 'calendar:list', false);
+    }
+    const targetSpaces = filter?.spaceId ? [filter.spaceId] : permitted;
+    return this.queryCalendarEvents(targetSpaces, filter);
+  }
+
+  getCalendarEventForMember(member: FamilyMember, eventId: string): CalendarEvent {
+    return this.requireCalendarEventForMember(member, eventId, 'calendar:get', false);
+  }
+
+  createCalendarEventForMember(
+    member: FamilyMember,
+    input: CreateCalendarEventInput & { spaceId: SpaceId }
+  ): { event: CalendarEvent; auditEntry: AuditLogEntry } {
+    this.requireMemberSpaceAccess(member, input.spaceId, 'calendar:create', true);
+    return this.createCalendarEventInternal({
+      spaceId: input.spaceId,
+      input,
+      actorMemberId: member.id,
+      botId: null,
+      defaultSource: input.source ?? 'local',
+    });
+  }
+
+  updateCalendarEventForMember(
+    member: FamilyMember,
+    eventId: string,
+    patch: UpdateCalendarEventPatch
+  ): { event: CalendarEvent; auditEntry: AuditLogEntry } {
+    const current = this.requireCalendarEventForMember(member, eventId, 'calendar:update', true);
+    if (patch.spaceId && patch.spaceId !== current.spaceId) {
+      this.requireMemberSpaceAccess(member, patch.spaceId, 'calendar:update', true);
+    }
+    return this.updateCalendarEventInternal(current, patch, {
+      actorMemberId: member.id,
+      botId: null,
+    });
+  }
+
+  deleteCalendarEventForMember(
+    member: FamilyMember,
+    eventId: string
+  ): { deleted: true; event: CalendarEvent; auditEntry: AuditLogEntry } {
+    const current = this.requireCalendarEventForMember(member, eventId, 'calendar:delete', true);
+    if (current.spaceId === 'family:parents' && member.role !== 'parent') {
+      throw new AccessDeniedError('Only parents may delete family:parents calendar events.', {
+        actorMemberId: member.id,
+        spaceId: current.spaceId,
+      });
+    }
+    return this.deleteCalendarEventInternal(current, {
+      actorMemberId: member.id,
+      botId: null,
+    });
+  }
+
+  private requireCalendarEventForMember(
+    member: FamilyMember,
+    eventId: string,
+    action: string,
+    write = false
+  ): CalendarEvent {
+    const row = this.db.get<CalendarEventRow>('SELECT * FROM calendar_events WHERE id = ?', [
+      eventId,
+    ]);
+    if (!row) {
+      throw new NotFoundError(`Calendar event "${eventId}" not found.`);
+    }
+    this.requireMemberSpaceAccess(member, row.space_id, action, write);
+    return this.mapCalendarEventRow(row);
+  }
+
+  private normalizeCalendarWindow(startAt: string, endAt: string): {
+    startIso: string;
+    endIso: string;
+  } {
+    const startMs = Date.parse(startAt);
+    const endMs = Date.parse(endAt);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) {
+      throw new Error('Calendar event startAt and endAt must be valid ISO timestamps.');
+    }
+    if (endMs <= startMs) {
+      throw new Error('Calendar event endAt must be after startAt.');
+    }
+    return {
+      startIso: new Date(startMs).toISOString(),
+      endIso: new Date(endMs).toISOString(),
+    };
+  }
+
+  private queryCalendarEvents(
+    targetSpaces: SpaceId[],
+    filter?: CalendarEventFilter
+  ): CalendarEvent[] {
+    if (targetSpaces.length === 0) return [];
+    const { placeholders, params } = this.buildInClause(targetSpaces);
+    let sql = `SELECT * FROM calendar_events WHERE space_id IN (${placeholders})`;
+    const queryParams: SQLInputValue[] = [...params];
+
+    if (filter?.from) {
+      const fromMs = Date.parse(filter.from);
+      if (Number.isFinite(fromMs)) {
+        sql += ' AND end_at > ?';
+        queryParams.push(new Date(fromMs).toISOString());
+      }
+    }
+    if (filter?.to) {
+      const toMs = Date.parse(filter.to);
+      if (Number.isFinite(toMs)) {
+        sql += ' AND start_at < ?';
+        queryParams.push(new Date(toMs).toISOString());
+      }
+    }
+    if (filter?.category) {
+      sql += ' AND category = ?';
+      queryParams.push(filter.category);
+    }
+
+    sql += ' ORDER BY start_at ASC, created_at ASC';
+
+    const events = this.db
+      .all<CalendarEventRow>(sql, queryParams)
+      .map((r) => this.mapCalendarEventRow(r));
+
+    if (filter?.memberId) {
+      const targetMemberId = filter.memberId;
+      return events.filter((evt) => evt.memberIds.includes(targetMemberId));
+    }
+    return events;
+  }
+
+  private createCalendarEventInternal(params: {
+    spaceId: SpaceId;
+    input: CreateCalendarEventInput;
+    actorMemberId: string;
+    botId: string | null;
+    defaultSource: CalendarEventSource;
+  }): { event: CalendarEvent; auditEntry: AuditLogEntry } {
+    const title = params.input.title.trim();
+    if (!title) {
+      throw new Error('Calendar event title is required.');
+    }
+
+    const { startIso, endIso } = this.normalizeCalendarWindow(
+      params.input.startAt,
+      params.input.endAt
+    );
+    const id = `cal_${crypto.randomUUID().slice(0, 8)}`;
+    const now = new Date().toISOString();
+    const memberIds = Array.from(
+      new Set((params.input.memberIds ?? []).map((m) => m.trim()).filter(Boolean))
+    );
+    const description = params.input.description?.trim() || null;
+    const location = params.input.location?.trim() || null;
+    const category: CalendarEventCategory = params.input.category ?? 'family';
+    const source: CalendarEventSource = params.input.source ?? params.defaultSource;
+    const attenuated = Boolean(params.input.attenuated);
+
+    this.db.run(
+      `INSERT INTO calendar_events (
+        id, space_id, title, description, location, start_at, end_at,
+        all_day, member_ids_json, category, source, attenuated,
+        created_by_member_id, created_by_bot_id, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        params.spaceId,
+        title,
+        description,
+        location,
+        startIso,
+        endIso,
+        params.input.allDay ? 1 : 0,
+        JSON.stringify(memberIds),
+        category,
+        source,
+        attenuated ? 1 : 0,
+        params.actorMemberId,
+        params.botId,
+        now,
+        now,
+      ]
+    );
+
+    const auditEntry = this.recordAudit({
+      actorMemberId: params.actorMemberId,
+      botId: params.botId,
+      spaceId: params.spaceId,
+      action: 'calendar:create',
+      outcome: 'allowed',
+      riskTier: 1,
+      reason: `Scheduled "${title}" in "${params.spaceId}".`,
+      metadata: {
+        eventId: id,
+        spaceId: params.spaceId,
+        startAt: startIso,
+        endAt: endIso,
+        undo: {
+          kind: 'delete_calendar_event',
+          eventId: id,
+          spaceId: params.spaceId,
+        },
+      },
+    });
+
+    const row = this.db.get<CalendarEventRow>('SELECT * FROM calendar_events WHERE id = ?', [id])!;
+    return { event: this.mapCalendarEventRow(row), auditEntry };
+  }
+
+  private updateCalendarEventInternal(
+    current: CalendarEvent,
+    patch: UpdateCalendarEventPatch,
+    meta: { actorMemberId: string; botId: string | null }
+  ): { event: CalendarEvent; auditEntry: AuditLogEntry } {
+    const nextSpaceId = patch.spaceId ?? current.spaceId;
+    const nextTitle =
+      patch.title !== undefined ? patch.title.trim() || current.title : current.title;
+    const nextDescription =
+      patch.description === null
+        ? null
+        : patch.description !== undefined
+          ? patch.description.trim() || null
+          : (current.description ?? null);
+    const nextLocation =
+      patch.location === null
+        ? null
+        : patch.location !== undefined
+          ? patch.location.trim() || null
+          : (current.location ?? null);
+    const { startIso, endIso } = this.normalizeCalendarWindow(
+      patch.startAt ?? current.startAt,
+      patch.endAt ?? current.endAt
+    );
+    const nextAllDay = patch.allDay !== undefined ? patch.allDay : current.allDay;
+    const nextMemberIds =
+      patch.memberIds !== undefined
+        ? Array.from(new Set(patch.memberIds.map((m) => m.trim()).filter(Boolean)))
+        : current.memberIds;
+    const nextCategory = patch.category ?? current.category;
+    const now = new Date().toISOString();
+
+    this.db.run(
+      `UPDATE calendar_events
+       SET space_id = ?, title = ?, description = ?, location = ?,
+           start_at = ?, end_at = ?, all_day = ?, member_ids_json = ?,
+           category = ?, updated_at = ?
+       WHERE id = ? AND space_id = ?`,
+      [
+        nextSpaceId,
+        nextTitle,
+        nextDescription,
+        nextLocation,
+        startIso,
+        endIso,
+        nextAllDay ? 1 : 0,
+        JSON.stringify(nextMemberIds),
+        nextCategory,
+        now,
+        current.id,
+        current.spaceId,
+      ]
+    );
+
+    const auditEntry = this.recordAudit({
+      actorMemberId: meta.actorMemberId,
+      botId: meta.botId,
+      spaceId: nextSpaceId,
+      action: 'calendar:update',
+      outcome: 'allowed',
+      riskTier: 1,
+      reason: `Updated calendar event "${nextTitle}" in "${nextSpaceId}".`,
+      metadata: {
+        eventId: current.id,
+        spaceId: nextSpaceId,
+        undo: {
+          kind: 'restore_calendar_event',
+          eventId: current.id,
+          previousEvent: current,
+          spaceId: nextSpaceId,
+        },
+      },
+    });
+
+    const row = this.db.get<CalendarEventRow>('SELECT * FROM calendar_events WHERE id = ?', [
+      current.id,
+    ])!;
+    return { event: this.mapCalendarEventRow(row), auditEntry };
+  }
+
+  private deleteCalendarEventInternal(
+    current: CalendarEvent,
+    meta: { actorMemberId: string; botId: string | null }
+  ): { deleted: true; event: CalendarEvent; auditEntry: AuditLogEntry } {
+    this.db.run('DELETE FROM calendar_events WHERE id = ? AND space_id = ?', [
+      current.id,
+      current.spaceId,
+    ]);
+
+    const auditEntry = this.recordAudit({
+      actorMemberId: meta.actorMemberId,
+      botId: meta.botId,
+      spaceId: current.spaceId,
+      action: 'calendar:delete',
+      outcome: 'allowed',
+      riskTier: 1,
+      reason: `Deleted calendar event "${current.title}" (${current.id}) in "${current.spaceId}".`,
+      metadata: {
+        eventId: current.id,
+        title: current.title,
+        spaceId: current.spaceId,
+        undo: {
+          kind: 'restore_calendar_event',
+          eventId: current.id,
+          previousEvent: current,
+          spaceId: current.spaceId,
+        },
+      },
+    });
+
+    return { deleted: true, event: current, auditEntry };
+  }
+
+  // ---------------------------------------------------------------------------
   // Inter-Bot Handoff Enforcement (`on_behalf_of`)
   // ---------------------------------------------------------------------------
 
@@ -1595,9 +2056,10 @@ export class PolicyRepository {
     auditId: string;
     undoneAction: string;
     spaceId: SpaceId | null;
-    resourceType: 'memory' | 'item' | 'artifact';
+    resourceType: 'memory' | 'item' | 'artifact' | 'calendar_event';
     deletedResourceId: string;
     artifact?: Artifact;
+    calendarEvent?: CalendarEvent;
     undoneAt: string;
   } {
     const row = this.db.get<AuditRow>('SELECT * FROM audit_log WHERE id = ?', [auditId]);
@@ -1647,13 +2109,17 @@ export class PolicyRepository {
           | 'remove_artifact_items'
           | 'restore_artifact_item'
           | 'restore_artifact_items'
-          | 'delete_artifact';
+          | 'delete_artifact'
+          | 'delete_calendar_event'
+          | 'restore_calendar_event';
         memoryId?: string;
         itemId?: string;
         artifactId?: string;
+        eventId?: string;
         itemIds?: string[];
         previousItem?: ChecklistItem;
         previousItems?: ChecklistItem[];
+        previousEvent?: CalendarEvent;
         spaceId?: SpaceId;
       };
     };
@@ -1664,9 +2130,10 @@ export class PolicyRepository {
     }
 
     const targetSpace = undo.spaceId ?? row.space_id;
-    let resourceType: 'memory' | 'item' | 'artifact';
+    let resourceType: 'memory' | 'item' | 'artifact' | 'calendar_event';
     let deletedResourceId: string;
     let updatedArtifact: Artifact | undefined;
+    let restoredCalendarEvent: CalendarEvent | undefined;
 
     if (undo.kind === 'delete_memory' && undo.memoryId) {
       resourceType = 'memory';
@@ -1793,6 +2260,67 @@ export class PolicyRepository {
           this.db.get<ArtifactRow>('SELECT * FROM artifacts WHERE id = ?', [artifact.id])!
         );
       }
+    } else if (undo.kind === 'delete_calendar_event' && undo.eventId) {
+      resourceType = 'calendar_event';
+      deletedResourceId = undo.eventId;
+      if (targetSpace) {
+        this.db.run('DELETE FROM calendar_events WHERE id = ? AND space_id = ?', [
+          undo.eventId,
+          targetSpace,
+        ]);
+      } else {
+        this.db.run('DELETE FROM calendar_events WHERE id = ?', [undo.eventId]);
+      }
+    } else if (undo.kind === 'restore_calendar_event' && undo.previousEvent) {
+      const prev = undo.previousEvent;
+      resourceType = 'calendar_event';
+      deletedResourceId = prev.id;
+      const now = new Date().toISOString();
+      this.db.run(
+        `INSERT INTO calendar_events (
+          id, space_id, title, description, location, start_at, end_at,
+          all_day, member_ids_json, category, source, attenuated,
+          created_by_member_id, created_by_bot_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          space_id = excluded.space_id,
+          title = excluded.title,
+          description = excluded.description,
+          location = excluded.location,
+          start_at = excluded.start_at,
+          end_at = excluded.end_at,
+          all_day = excluded.all_day,
+          member_ids_json = excluded.member_ids_json,
+          category = excluded.category,
+          source = excluded.source,
+          attenuated = excluded.attenuated,
+          updated_at = excluded.updated_at`,
+        [
+          prev.id,
+          prev.spaceId,
+          prev.title,
+          prev.description ?? null,
+          prev.location ?? null,
+          prev.startAt,
+          prev.endAt,
+          prev.allDay ? 1 : 0,
+          JSON.stringify(prev.memberIds ?? []),
+          prev.category,
+          prev.source,
+          prev.attenuated ? 1 : 0,
+          prev.createdByMemberId,
+          prev.createdByBotId ?? null,
+          prev.createdAt,
+          now,
+        ]
+      );
+      const restoredRow = this.db.get<CalendarEventRow>(
+        'SELECT * FROM calendar_events WHERE id = ?',
+        [prev.id]
+      );
+      if (restoredRow) {
+        restoredCalendarEvent = this.mapCalendarEventRow(restoredRow);
+      }
     } else {
       throw new Error(`Unsupported undo payload kind "${String(undo.kind)}".`);
     }
@@ -1825,6 +2353,7 @@ export class PolicyRepository {
       resourceType,
       deletedResourceId,
       ...(updatedArtifact ? { artifact: updatedArtifact } : {}),
+      ...(restoredCalendarEvent ? { calendarEvent: restoredCalendarEvent } : {}),
       undoneAt,
     };
   }
@@ -2032,6 +2561,27 @@ export class PolicyRepository {
       version: Number(row.version),
       updatedByMemberId: row.updated_by_member_id,
       updatedByBotId: row.updated_by_bot_id,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private mapCalendarEventRow(row: CalendarEventRow): CalendarEvent {
+    return {
+      id: row.id,
+      spaceId: row.space_id,
+      title: row.title,
+      ...(row.description !== null ? { description: row.description } : {}),
+      ...(row.location !== null ? { location: row.location } : {}),
+      startAt: row.start_at,
+      endAt: row.end_at,
+      allDay: row.all_day === 1,
+      memberIds: JSON.parse(row.member_ids_json) as string[],
+      category: row.category,
+      source: row.source,
+      ...(row.attenuated === 1 ? { attenuated: true } : {}),
+      createdByMemberId: row.created_by_member_id,
+      ...(row.created_by_bot_id !== null ? { createdByBotId: row.created_by_bot_id } : {}),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };

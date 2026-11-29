@@ -192,4 +192,46 @@ describe('BotWorkspacePanel inspector sidebar toggle', () => {
     );
     expect(html).toContain('Shared Grocery List (+Milk, +Coffee) · Open');
   });
+
+  it('renders clickable Calendar Updated chips under bot replies when messageCalendarUpdates is supplied', () => {
+    const html = renderToStaticMarkup(
+      React.createElement(BotWorkspacePanel, {
+        member: mockMember,
+        activeSpaceId: 'family:shared',
+        workspace: mockWorkspace,
+        messages: [
+          ...mockMessages,
+          {
+            id: 'msg-bot-cal-1',
+            spaceId: 'family:shared',
+            botId: 'scheduler',
+            senderType: 'bot',
+            senderId: 'scheduler',
+            content: 'Scheduled Dentist for tomorrow at 3:00 PM.',
+            createdAt: '2026-11-29T08:02:00.000Z',
+          },
+        ],
+        memories: mockMemories,
+        undoableActions: [],
+        messageCalendarUpdates: {
+          'msg-bot-cal-1': [
+            {
+              eventId: 'cal_dentist_1',
+              title: 'Dentist',
+              startAt: '2026-11-30T15:00:00.000Z',
+              endAt: '2026-11-30T16:00:00.000Z',
+              spaceId: 'family:shared',
+            },
+          ],
+        },
+        aclNotice: null,
+        onSendMessage: async () => {},
+        onAddMemory: async () => {},
+        onUndoAction: async () => {},
+        onOpenCalendar: () => {},
+      })
+    );
+    expect(html).toContain('Calendar Updated: Dentist');
+    expect(html).toContain('· Open');
+  });
 });

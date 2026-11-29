@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Archive,
   Bot,
+  Calendar,
   CheckSquare,
   FileLock2,
   FolderLock,
@@ -19,6 +20,7 @@ import type { BotRosterEntry } from '../api/hubClient';
 export type NavSection =
   | 'bot'
   | 'items'
+  | 'calendar'
   | 'artifacts'
   | 'automations'
   | 'vault'
@@ -35,6 +37,7 @@ interface LeftRailProps {
   activeBotId: string;
   activeSection: NavSection;
   needsYouCount: number;
+  todayEventCount?: number;
   uncheckedGroceryCount?: number;
   openSuggestionsCount?: number;
   onSelectSpace: (spaceId: SpaceId) => void;
@@ -50,6 +53,7 @@ export const LeftRail: React.FC<LeftRailProps> = ({
   activeBotId,
   activeSection,
   needsYouCount,
+  todayEventCount = 0,
   uncheckedGroceryCount = 0,
   openSuggestionsCount = 0,
   onSelectSpace,
@@ -121,6 +125,29 @@ export const LeftRail: React.FC<LeftRailProps> = ({
               {needsYouCount > 0 && (
                 <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300 ring-1 ring-amber-500/40">
                   {needsYouCount} Needs You
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onSelectSection('calendar')}
+              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                activeSection === 'calendar'
+                  ? 'bg-slate-800 text-white ring-1 ring-slate-700'
+                  : 'text-slate-300 hover:bg-slate-800/60'
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <Calendar className="h-3.5 w-3.5 text-sky-400" />
+                <span>Calendar</span>
+              </span>
+              {todayEventCount > 0 && (
+                <span
+                  aria-label={`${todayEventCount} events today`}
+                  className="rounded-full bg-sky-500/20 px-2 py-0.5 text-[10px] font-semibold text-sky-300 ring-1 ring-sky-500/40"
+                >
+                  {todayEventCount} Today
                 </span>
               )}
             </button>

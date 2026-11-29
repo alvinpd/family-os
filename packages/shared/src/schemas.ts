@@ -370,6 +370,8 @@ export const BotToolNameSchema = z.enum([
   'add_list_items',
   'toggle_list_item',
   'read_artifact',
+  'create_calendar_event',
+  'list_calendar_events',
 ]);
 export type BotToolName = z.infer<typeof BotToolNameSchema>;
 
@@ -435,6 +437,7 @@ export const RealtimeEventTypeSchema = z.enum([
   'item.needs_you',
   'memory.changed',
   'artifact.updated',
+  'calendar.updated',
   'automation.triggered',
   'suggestion.updated',
   'vault.updated',
@@ -977,3 +980,97 @@ export const ArtifactUpdateItemInputSchema = z.object({
   category: z.string().nullable().optional(),
 });
 export type ArtifactUpdateItemInput = z.infer<typeof ArtifactUpdateItemInputSchema>;
+
+// ============================================================================
+// Phase 6: Shared Family Calendar (Space-Scoped Events, Free/Busy & Conflicts)
+// ============================================================================
+
+export const CalendarEventCategorySchema = z.enum([
+  'family',
+  'school',
+  'sports',
+  'medical',
+  'work_busy',
+  'personal',
+]);
+export type CalendarEventCategory = z.infer<typeof CalendarEventCategorySchema>;
+
+export const CalendarEventSourceSchema = z.enum([
+  'local',
+  'scheduler_bot',
+  'work_freebusy',
+  'connector',
+]);
+export type CalendarEventSource = z.infer<typeof CalendarEventSourceSchema>;
+
+const IsoDatetimeWithOffsetSchema = z.string().datetime({ offset: true });
+
+export const CalendarEventSchema = z.object({
+  id: z.string().min(1),
+  spaceId: SpaceIdSchema,
+  title: z.string().min(1),
+  description: z.string().optional(),
+  location: z.string().optional(),
+  startAt: IsoDatetimeWithOffsetSchema,
+  endAt: IsoDatetimeWithOffsetSchema,
+  allDay: z.boolean().default(false),
+  memberIds: z.array(z.string().min(1)).default([]),
+  category: CalendarEventCategorySchema,
+  source: CalendarEventSourceSchema,
+  attenuated: z.boolean().optional(),
+  createdByMemberId: z.string().min(1),
+  createdByBotId: z.string().min(1).optional(),
+  createdAt: IsoDatetimeWithOffsetSchema,
+  updatedAt: IsoDatetimeWithOffsetSchema,
+});
+export type CalendarEvent = z.infer<typeof CalendarEventSchema>;
+
+export const CalendarConflictSchema = z.object({
+  eventAId: z.string().min(1),
+  eventBId: z.string().min(1),
+  overlapStart: IsoDatetimeWithOffsetSchema,
+  overlapEnd: IsoDatetimeWithOffsetSchema,
+  memberIds: z.array(z.string().min(1)).default([]),
+});
+export type CalendarConflict = z.infer<typeof CalendarConflictSchema>;
+
+export const CalendarUpdateSummarySchema = z.object({
+  eventId: z.string().min(1),
+  title: z.string().min(1),
+  startAt: IsoDatetimeWithOffsetSchema,
+  endAt: IsoDatetimeWithOffsetSchema,
+  spaceId: SpaceIdSchema,
+});
+export type CalendarUpdateSummary = z.infer<typeof CalendarUpdateSummarySchema>;
+
+export const CalendarEventCreateInputSchema = z
+  .object({
+    spaceId: SpaceIdSchema,
+    title: z.string().min(1, 'Event title is required'),
+    description: z.string().optional(),
+    location: z.string().optional(),
+    startAt: IsoDatetimeWithOffsetSchema,
+    endAt: IsoDatetimeWithOffsetSchema,
+    allDay: z.boolean().default(false),
+    memberIds: z.array(z.string().min(1)).default([]),
+    category: CalendarEventCategorySchema.default('family'),
+    source: CalendarEventSourceSchema.optional(),
+  })
+  .refine((data) => Date.parse(data.endAt) > Date.parse(data.startAt), {
+    message: 'endAt must be after startAt',
+    path: ['endAt'],
+  });
+export type CalendarEventCreateInput = z.infer<typeof CalendarEventCreateInputSchema>;
+
+export const CalendarEventUpdateInputSchema = z.object({
+  spaceId: SpaceIdSchema.optional(),
+  title: z.string().min(1).optional(),
+  description: z.string().nullable().optional(),
+  location: z.string().nullable().optional(),
+  startAt: IsoDatetimeWithOffsetSchema.optional(),
+  endAt: IsoDatetimeWithOffsetSchema.optional(),
+  allDay: z.boolean().optional(),
+  memberIds: z.array(z.string().min(1)).optional(),
+  category: CalendarEventCategorySchema.optional(),
+});
+export type CalendarEventUpdateInput = z.infer<typeof CalendarEventUpdateInputSchema>;

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   resolveMemberPermittedSpaces,
   type ArtifactUpdateSummary,
+  type CalendarUpdateSummary,
   type ChatMessage,
   type FamilyMember,
   type InterBotEnvelope,
@@ -74,6 +75,7 @@ export interface InterBotSendResult {
   botReply: ChatMessage;
   itemComment?: ItemComment;
   artifactUpdates?: ArtifactUpdateSummary[];
+  calendarUpdates?: CalendarUpdateSummary[];
   undoableActions?: UndoableActionRef[];
 }
 
@@ -238,6 +240,7 @@ export class InterBotOrchestrator {
         botReply: result.botReply,
         itemComment,
         artifactUpdates: result.artifactUpdates,
+        calendarUpdates: result.calendarUpdates,
         undoableActions: result.undoableActions,
       };
     } catch (err) {

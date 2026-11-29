@@ -15,6 +15,12 @@ import type {
   BackupStatusResponse,
   BotManifest,
   BotWorkspace,
+  CalendarConflict,
+  CalendarEvent,
+  CalendarEventCategory,
+  CalendarEventCreateInput,
+  CalendarEventUpdateInput,
+  CalendarUpdateSummary,
   ChatMessage,
   ChecklistItem,
   ChildLimits,
@@ -116,6 +122,7 @@ export interface BotChatResponse {
   createdItems: HouseholdItem[];
   createdMemories: MemoryEntry[];
   artifactUpdates?: ArtifactUpdateSummary[];
+  calendarUpdates?: CalendarUpdateSummary[];
   undoableActions: UndoableActionRef[];
 }
 
@@ -422,14 +429,93 @@ export class HubClient {
   ): Promise<{
     undone: boolean;
     auditId: string;
-    resourceType: 'memory' | 'item' | 'artifact';
+    resourceType: 'memory' | 'item' | 'artifact' | 'calendar_event';
     deletedResourceId: string;
     artifact?: Artifact;
+    calendarEvent?: CalendarEvent;
   }> {
     return hubFetch(this.hubUrl, `/api/audit/${auditId}/undo`, {
       method: 'POST',
       memberId,
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Phase 6: Shared Family Calendar
+  // ---------------------------------------------------------------------------
+
+  async listCalendarEvents(
+    memberId: string,
+    options?: {
+      from?: string;
+      to?: string;
+      spaceId?: SpaceId;
+      memberId?: string;
+      category?: CalendarEventCategory;
+      includeWorkFreeBusy?: boolean;
+    }
+  ): Promise<{ events: CalendarEvent[]; conflicts: CalendarConflict[] }> {
+    const params = new URLSearchParams();
+    if (options?.from) params.set('from', options.from);
+    if (options?.to) params.set('to', options.to);
+    if (options?.spaceId) params.set('spaceId', options.spaceId);
+    if (options?.memberId) params.set('memberId', options.memberId);
+    if (options?.category) params.set('category', options.category);
+    if (options?.includeWorkFreeBusy !== undefined) {
+      params.set('includeWorkFreeBusy', String(options.includeWorkFreeBusy));
+    }
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return hubFetch<{ events: CalendarEvent[]; conflicts: CalendarConflict[] }>(
+      this.hubUrl,
+      `/api/calendar/events${qs}`,
+      { memberId }
+    );
+  }
+
+  async createCalendarEvent(
+    memberId: string,
+    input: CalendarEventCreateInput
+  ): Promise<{ event: CalendarEvent; auditId: string }> {
+    return hubFetch<{ event: CalendarEvent; auditId: string }>(
+      this.hubUrl,
+      '/api/calendar/events',
+      {
+        method: 'POST',
+        memberId,
+        spaceId: input.spaceId,
+        body: input,
+      }
+    );
+  }
+
+  async updateCalendarEvent(
+    memberId: string,
+    eventId: string,
+    patch: CalendarEventUpdateInput
+  ): Promise<{ event: CalendarEvent; auditId: string }> {
+    return hubFetch<{ event: CalendarEvent; auditId: string }>(
+      this.hubUrl,
+      `/api/calendar/events/${eventId}`,
+      {
+        method: 'PATCH',
+        memberId,
+        body: patch,
+      }
+    );
+  }
+
+  async deleteCalendarEvent(
+    memberId: string,
+    eventId: string
+  ): Promise<{ deleted: boolean; eventId: string; auditId: string }> {
+    return hubFetch<{ deleted: boolean; eventId: string; auditId: string }>(
+      this.hubUrl,
+      `/api/calendar/events/${eventId}`,
+      {
+        method: 'DELETE',
+        memberId,
+      }
+    );
   }
 
   // ---------------------------------------------------------------------------

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -9,6 +10,9 @@ import {
   ArtifactKindSchema,
   ArtifactUpdateInputSchema,
   ArtifactUpdateItemInputSchema,
+  CalendarEventCategorySchema,
+  CalendarEventCreateInputSchema,
+  CalendarEventUpdateInputSchema,
   ChildLimitsUpdateInputSchema,
   ConfigurableProviderNameSchema,
   ConnectorConfigInputSchema,
@@ -25,6 +29,7 @@ import {
   type AutomationCreateInput,
   type AutomationUpdateInput,
   type BotManifest,
+  type CalendarEvent,
   type FamilyMember,
   type HostSessionStatus,
   type KioskElevationStatus,
@@ -41,6 +46,7 @@ import type { BackupManager } from '../backup/backup-manager.js';
 import { BackupIntegrityError } from '../backup/backup-manager.js';
 import type { BotWorkspaceLoader } from '../bots/workspace-loader.js';
 import type { BotRunner, BotRunnerEventSink } from '../bots/bot-runner.js';
+import { computeCalendarConflicts } from '../calendar/conflicts.js';
 import type { ConnectorGateway } from '../connectors/connector-gateway.js';
 import type { KioskManager } from '../kiosk/kiosk-manager.js';
 import { PrivacyBlockedError } from '../llm/llm-router.js';
@@ -954,6 +960,17 @@ export class HubServer implements BotRunnerEventSink {
                 auditId: result.auditId,
               },
             });
+          } else if (result.resourceType === 'calendar_event') {
+            this.broadcast({
+              type: 'calendar.updated',
+              spaceId: result.spaceId,
+              payload: {
+                action: 'undone',
+                eventId: result.deletedResourceId,
+                ...(result.calendarEvent ? { event: result.calendarEvent } : {}),
+                auditId: result.auditId,
+              },
+            });
           } else {
             this.broadcast({
               type: 'item.updated',
@@ -1189,6 +1206,197 @@ export class HubServer implements BotRunnerEventSink {
           },
         });
         return this.sendJson(res, 200, { deleted: true, artifactId: result.artifact.id });
+      }
+
+      // -----------------------------------------------------------------------
+      // Phase 6: Shared Family Calendar REST API & Attenuated Work Free/Busy
+      // -----------------------------------------------------------------------
+
+      // GET /api/calendar/events (?from=&to=&spaceId=&memberId=&category=&includeWorkFreeBusy=true)
+      if (method === 'GET' && pathname === '/api/calendar/events') {
+        const auth = this.authenticateRequest(req, url);
+        const rawSpace = url.searchParams.get('spaceId');
+        const spaceId = rawSpace ? SpaceIdSchema.parse(rawSpace) : undefined;
+        const from = url.searchParams.get('from') ?? undefined;
+        const to = url.searchParams.get('to') ?? undefined;
+        const memberId = url.searchParams.get('memberId') ?? undefined;
+        const rawCategory = url.searchParams.get('category');
+        const category = rawCategory
+          ? CalendarEventCategorySchema.parse(rawCategory)
+          : undefined;
+        const rawFreeBusy = url.searchParams.get('includeWorkFreeBusy');
+        const includeWorkFreeBusy = rawFreeBusy !== 'false' && rawFreeBusy !== '0';
+
+        const localEvents = this.repository.listCalendarEventsForMember(auth.member, {
+          spaceId,
+          from,
+          to,
+          memberId,
+          category,
+        });
+
+        const workBusyEvents: CalendarEvent[] = [];
+        const permittedSpaces = resolveMemberPermittedSpaces(auth.member);
+        const filteredMember = memberId ? this.repository.getMember(memberId) : undefined;
+        const memberAllowsWorkBlocks =
+          !memberId || !filteredMember || filteredMember.role === 'parent';
+
+        if (
+          includeWorkFreeBusy &&
+          (!spaceId || spaceId === 'family:shared') &&
+          (!category || category === 'work_busy') &&
+          permittedSpaces.includes('family:shared') &&
+          memberAllowsWorkBlocks &&
+          this.phase3?.connectorGateway
+        ) {
+          const schedulerBot = this.botLoader.getManifestMap().get('scheduler');
+          if (schedulerBot) {
+            const calRes = await this.phase3.connectorGateway.invokeConnectorTool(
+              {
+                member: auth.member,
+                bot: schedulerBot,
+                activeSpace: 'family:shared',
+              },
+              'calendar',
+              'list_events',
+              { calendar: 'work' },
+              { emitEvents: false }
+            );
+
+            if (calRes.outcome === 'allowed' && calRes.data && typeof calRes.data === 'object') {
+              const rawBlocks =
+                (calRes.data as { events?: Array<Record<string, unknown>> }).events ?? [];
+              const fromMs = from ? Date.parse(from) : Number.NaN;
+              const toMs = to ? Date.parse(to) : Number.NaN;
+
+              rawBlocks.forEach((blk, idx) => {
+                const startRaw =
+                  typeof blk.start === 'string'
+                    ? blk.start
+                    : typeof blk.startAt === 'string'
+                      ? blk.startAt
+                      : '';
+                const endRaw =
+                  typeof blk.end === 'string'
+                    ? blk.end
+                    : typeof blk.endAt === 'string'
+                      ? blk.endAt
+                      : '';
+                const startMs = Date.parse(startRaw);
+                const endMs = Date.parse(endRaw);
+                if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+                  return;
+                }
+                if (Number.isFinite(fromMs) && endMs <= fromMs) return;
+                if (Number.isFinite(toMs) && startMs >= toMs) return;
+
+                const startIso = new Date(startMs).toISOString();
+                const endIso = new Date(endMs).toISOString();
+                const hash = crypto
+                  .createHash('sha1')
+                  .update(`${startIso}|${endIso}`)
+                  .digest('hex')
+                  .slice(0, 6);
+
+                workBusyEvents.push({
+                  id: `work_fb_${idx}_${hash}`,
+                  spaceId: 'family:shared',
+                  title: 'Busy (Work)',
+                  startAt: startIso,
+                  endAt: endIso,
+                  allDay: false,
+                  memberIds: [],
+                  category: 'work_busy',
+                  source: 'work_freebusy',
+                  attenuated: true,
+                  createdByMemberId: 'system',
+                  createdByBotId: 'scheduler',
+                  createdAt: startIso,
+                  updatedAt: startIso,
+                });
+              });
+            }
+          }
+        }
+
+        const events = [...localEvents, ...workBusyEvents].sort(
+          (a, b) => Date.parse(a.startAt) - Date.parse(b.startAt)
+        );
+        const conflicts = computeCalendarConflicts(events);
+        return this.sendJson(res, 200, { events, conflicts });
+      }
+
+      // POST /api/calendar/events
+      if (method === 'POST' && pathname === '/api/calendar/events') {
+        const auth = this.authenticateRequest(req, url);
+        const body = await this.readJsonBody(req);
+        const parsed = CalendarEventCreateInputSchema.parse({
+          ...body,
+          spaceId:
+            body.spaceId ??
+            (req.headers['x-space-id'] as string | undefined) ??
+            url.searchParams.get('spaceId') ??
+            'family:shared',
+        });
+        const { event, auditEntry } = this.repository.createCalendarEventForMember(
+          auth.member,
+          parsed
+        );
+        this.broadcast({
+          type: 'calendar.updated',
+          spaceId: event.spaceId,
+          payload: { action: 'created', event, auditId: auditEntry.id },
+        });
+        return this.sendJson(res, 201, { event, auditId: auditEntry.id });
+      }
+
+      // GET / PATCH / DELETE /api/calendar/events/:id
+      const calendarEventMatch = /^\/api\/calendar\/events\/([a-z0-9_-]+)$/.exec(pathname);
+      if (calendarEventMatch && method === 'GET') {
+        const auth = this.authenticateRequest(req, url);
+        const event = this.repository.getCalendarEventForMember(
+          auth.member,
+          calendarEventMatch[1]!
+        );
+        return this.sendJson(res, 200, { event });
+      }
+      if (calendarEventMatch && method === 'PATCH') {
+        const auth = this.authenticateRequest(req, url);
+        const body = await this.readJsonBody(req);
+        const patch = CalendarEventUpdateInputSchema.parse(body);
+        const { event, auditEntry } = this.repository.updateCalendarEventForMember(
+          auth.member,
+          calendarEventMatch[1]!,
+          patch
+        );
+        this.broadcast({
+          type: 'calendar.updated',
+          spaceId: event.spaceId,
+          payload: { action: 'updated', event, auditId: auditEntry.id },
+        });
+        return this.sendJson(res, 200, { event, auditId: auditEntry.id });
+      }
+      if (calendarEventMatch && method === 'DELETE') {
+        const auth = this.authenticateRequest(req, url);
+        const result = this.repository.deleteCalendarEventForMember(
+          auth.member,
+          calendarEventMatch[1]!
+        );
+        this.broadcast({
+          type: 'calendar.updated',
+          spaceId: result.event.spaceId,
+          payload: {
+            action: 'deleted',
+            eventId: result.event.id,
+            event: result.event,
+            auditId: result.auditEntry.id,
+          },
+        });
+        return this.sendJson(res, 200, {
+          deleted: true,
+          eventId: result.event.id,
+          auditId: result.auditEntry.id,
+        });
       }
 
       // GET /api/audit (Parents-only)

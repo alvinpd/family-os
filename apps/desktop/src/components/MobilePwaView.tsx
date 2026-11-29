@@ -4,6 +4,7 @@ import {
   ArrowUpRight,
   Bot,
   Brain,
+  Calendar,
   CheckCircle2,
   CheckSquare,
   Download,
@@ -26,6 +27,7 @@ import type {
   Artifact,
   ArtifactUpdateSummary,
   BotWorkspace,
+  CalendarUpdateSummary,
   ChatMessage,
   FamilyMember,
   HouseholdItem,
@@ -38,11 +40,13 @@ import type {
 } from '@family-os/shared';
 import { hubClient, type BotRosterEntry } from '../api/hubClient';
 import { ArtifactsPanel } from './ArtifactsPanel';
+import { CalendarPanel } from './CalendarPanel';
 
-export type MobileTab = 'inbox' | 'artifacts' | 'chat' | 'spaces' | 'vault';
+export type MobileTab = 'inbox' | 'calendar' | 'artifacts' | 'chat' | 'spaces' | 'vault';
 
 interface MobilePwaViewProps {
   member: FamilyMember & { effectivePermittedSpaces: SpaceId[] };
+  members: FamilyMember[];
   pairedDeviceLabel: string | null;
   wsConnected: boolean;
   permittedSpaces: Space[];
@@ -54,16 +58,22 @@ interface MobilePwaViewProps {
   artifacts: Artifact[];
   selectedArtifactId: string | null;
   uncheckedGroceryCount: number;
+  todayEventCount?: number;
+  calendarRefreshSignal?: number;
+  focusedCalendarEventId?: string | null;
   messages: ChatMessage[];
   memories: MemoryEntry[];
   undoableActions: UndoableActionRef[];
   messageArtifactUpdates?: Record<string, ArtifactUpdateSummary[]>;
+  messageCalendarUpdates?: Record<string, CalendarUpdateSummary[]>;
   aclNotice: string | null;
   canSwitchToDesktop: boolean;
   onSelectSpace: (spaceId: SpaceId) => void;
   onSelectBot: (botId: string) => void;
   onSelectArtifact: (artifactId: string | null) => void;
   onRefreshArtifacts: () => Promise<void>;
+  onFocusedCalendarEventHandled?: () => void;
+  onSelectCalendarEvent?: (eventId: string) => void;
   onSendMessage: (content: string) => Promise<void>;
   onAddMemory: (title: string, content: string) => Promise<void>;
   onApproveAsk: (itemId: string, optionId: string, verifiedWithPin: boolean) => Promise<void>;
@@ -74,6 +84,7 @@ interface MobilePwaViewProps {
 
 export const MobilePwaView: React.FC<MobilePwaViewProps> = ({
   member,
+  members,
   pairedDeviceLabel,
   wsConnected,
   permittedSpaces,
@@ -85,16 +96,22 @@ export const MobilePwaView: React.FC<MobilePwaViewProps> = ({
   artifacts,
   selectedArtifactId,
   uncheckedGroceryCount,
+  todayEventCount = 0,
+  calendarRefreshSignal = 0,
+  focusedCalendarEventId,
   messages,
   memories,
   undoableActions,
   messageArtifactUpdates,
+  messageCalendarUpdates,
   aclNotice,
   canSwitchToDesktop,
   onSelectSpace,
   onSelectBot,
   onSelectArtifact,
   onRefreshArtifacts,
+  onFocusedCalendarEventHandled,
+  onSelectCalendarEvent,
   onSendMessage,
   onAddMemory,
   onApproveAsk,
@@ -358,7 +375,22 @@ export const MobilePwaView: React.FC<MobilePwaViewProps> = ({
           </div>
         )}
 
-        {/* TAB 2: HOUSEHOLD ARTIFACTS */}
+        {/* TAB 2: SHARED FAMILY CALENDAR */}
+        {tab === 'calendar' && (
+          <CalendarPanel
+            member={member}
+            members={members}
+            permittedSpaces={permittedSpaces}
+            activeSpaceId={activeSpaceId}
+            refreshSignal={calendarRefreshSignal}
+            focusedEventId={focusedCalendarEventId}
+            onFocusedEventHandled={onFocusedCalendarEventHandled}
+            onUndoAction={onUndoAction}
+            compact={true}
+          />
+        )}
+
+        {/* TAB 3: HOUSEHOLD ARTIFACTS */}
         {tab === 'artifacts' && (
           <ArtifactsPanel
             member={member}
@@ -422,9 +454,11 @@ export const MobilePwaView: React.FC<MobilePwaViewProps> = ({
                       </div>
                       <p className="whitespace-pre-wrap">{msg.content}</p>
                     </div>
-                    {!isUser && messageArtifactUpdates?.[msg.id]?.length ? (
+                    {!isUser &&
+                    (messageArtifactUpdates?.[msg.id]?.length ||
+                      messageCalendarUpdates?.[msg.id]?.length) ? (
                       <div className="mt-1 flex flex-wrap gap-1.5">
-                        {messageArtifactUpdates[msg.id]!.map((upd) => {
+                        {messageArtifactUpdates?.[msg.id]?.map((upd) => {
                           const changeSummary =
                             upd.addedItems.length > 0
                               ? upd.addedItems.map((it) => `+${it}`).join(', ')
@@ -444,6 +478,30 @@ export const MobilePwaView: React.FC<MobilePwaViewProps> = ({
                               <ShoppingCart className="h-3 w-3 text-emerald-400" />
                               <span>
                                 {upd.title} ({changeSummary}) · Open
+                              </span>
+                            </button>
+                          );
+                        })}
+                        {messageCalendarUpdates?.[msg.id]?.map((cal) => {
+                          const whenLabel = new Date(cal.startAt).toLocaleString([], {
+                            month: 'short',
+                            day: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          });
+                          return (
+                            <button
+                              key={`${msg.id}_cal_${cal.eventId}`}
+                              type="button"
+                              onClick={() => {
+                                onSelectCalendarEvent?.(cal.eventId);
+                                setTab('calendar');
+                              }}
+                              className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-0.5 text-[10px] font-medium text-sky-200"
+                            >
+                              <Calendar className="h-3 w-3 text-sky-400" />
+                              <span>
+                                Calendar Updated: {cal.title} ({whenLabel}) · Open
                               </span>
                             </button>
                           );
@@ -662,7 +720,7 @@ export const MobilePwaView: React.FC<MobilePwaViewProps> = ({
       </main>
 
       {/* Bottom Tab Navigation */}
-      <nav className="grid shrink-0 grid-cols-5 border-t border-slate-800 bg-slate-900/95 pb-safe">
+      <nav className="grid shrink-0 grid-cols-6 border-t border-slate-800 bg-slate-900/95 pb-safe">
         <button
           type="button"
           onClick={() => setTab('inbox')}
@@ -679,6 +737,24 @@ export const MobilePwaView: React.FC<MobilePwaViewProps> = ({
             )}
           </span>
           <span>Inbox</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setTab('calendar')}
+          className={`flex flex-col items-center gap-1 py-2.5 text-[11px] font-medium ${
+            tab === 'calendar' ? 'text-indigo-400' : 'text-slate-400'
+          }`}
+        >
+          <span className="relative">
+            <Calendar className="h-4 w-4" />
+            {todayEventCount > 0 && (
+              <span className="absolute -right-2.5 -top-1.5 rounded-full bg-sky-500 px-1 text-[9px] font-bold text-slate-950">
+                {todayEventCount}
+              </span>
+            )}
+          </span>
+          <span>Calendar</span>
         </button>
 
         <button

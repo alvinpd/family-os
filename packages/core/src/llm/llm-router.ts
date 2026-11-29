@@ -8,6 +8,7 @@ import type {
   SpaceId,
   UsageLogEntry,
 } from '@family-os/shared';
+import { parseCalendarIntent } from '../bots/calendar-intent.js';
 import { parseGroceryRestockIntent } from '../bots/grocery-intent.js';
 import type { PolicyRepository } from '../repository/policy-repository.js';
 import type { SecretStore, StoredProviderConfig } from '../secrets/secret-store.js';
@@ -53,6 +54,10 @@ export interface LlmCompletionRequest {
    * Optional override for privacy enforcement; combined via logical OR with `bot.model_route.local_only`.
    */
   localOnly?: boolean;
+  /**
+   * Optional reference timestamp for deterministic scheduling intent parsing.
+   */
+  now?: Date;
 }
 
 export interface LlmCompletionResponse {
@@ -764,34 +769,90 @@ export class LlmRouter {
         name: 'read_artifact',
         arguments: { kind },
       });
-    } else if (request.bot.id !== 'tutor') {
-      const groceryIntent = parseGroceryRestockIntent(latestUserMsg);
-      if (groceryIntent.matched && groceryIntent.items.length > 0) {
-        if (request.bot.id === 'home-chef' && allowedToolNames.has('add_list_items')) {
-          toolCalls.push({
-            id: `tc_mock_grocery_${crypto.randomUUID().slice(0, 6)}`,
-            name: 'add_list_items',
-            arguments: {
-              kind: 'grocery_list',
-              items: groceryIntent.items,
-            },
-          });
-          overrideText = `[${request.bot.name} · ${request.spaceId}] Got it, ${displayName}! I updated the Shared Grocery List with ${groceryIntent.items.join(' and ')}.`;
-        } else if (
-          request.bot.handoffs.can_message.includes('home-chef') &&
-          allowedToolNames.has('handoff_to_bot')
+    } else {
+      let calendarHandled = false;
+      if (request.bot.id === 'scheduler') {
+        const calIntent = parseCalendarIntent(
+          latestUserMsg,
+          request.now ?? new Date(),
+          request.memberId
+        );
+        if (
+          calIntent.matched &&
+          calIntent.action === 'create' &&
+          allowedToolNames.has('create_calendar_event')
         ) {
+          calendarHandled = true;
           toolCalls.push({
-            id: `tc_mock_handoff_grocery_${crypto.randomUUID().slice(0, 6)}`,
-            name: 'handoff_to_bot',
+            id: `tc_mock_cal_create_${crypto.randomUUID().slice(0, 6)}`,
+            name: 'create_calendar_event',
             arguments: {
-              toBotId: 'home-chef',
-              subject: 'Add pantry restock items to Shared Grocery List',
-              body: `Add ${groceryIntent.items.join(' and ')} to the Shared Grocery List`,
-              spaceId: 'family:shared',
+              title: calIntent.title,
+              startAt: calIntent.startAt,
+              endAt: calIntent.endAt,
+              allDay: calIntent.allDay,
+              category: calIntent.category,
+              memberIds: calIntent.memberIds,
+              ...(calIntent.location ? { location: calIntent.location } : {}),
             },
           });
-          overrideText = `[${request.bot.name} · ${request.spaceId}] Got it, ${displayName}! I handed this off to Home Chef to add ${groceryIntent.items.join(' and ')} to the Shared Grocery List.`;
+          const startDate = new Date(calIntent.startAt);
+          const dateLabel = startDate.toLocaleDateString([], {
+            weekday: 'short',
+            month: 'short',
+            day: 'numeric',
+          });
+          const timeLabel = calIntent.allDay
+            ? 'All Day'
+            : startDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+          overrideText = `[${request.bot.name} · ${request.spaceId}] Scheduled "${calIntent.title}" for ${dateLabel} at ${timeLabel} (Tier 1 reversible — 1-tap undo available).`;
+        } else if (
+          calIntent.matched &&
+          calIntent.action === 'list' &&
+          allowedToolNames.has('list_calendar_events')
+        ) {
+          calendarHandled = true;
+          toolCalls.push({
+            id: `tc_mock_cal_list_${crypto.randomUUID().slice(0, 6)}`,
+            name: 'list_calendar_events',
+            arguments: {
+              from: calIntent.from,
+              to: calIntent.to,
+            },
+          });
+          overrideText = `[${request.bot.name} · ${request.spaceId}] Here is the ${request.spaceId} calendar for ${calIntent.rangeLabel}:`;
+        }
+      }
+
+      if (!calendarHandled && request.bot.id !== 'tutor') {
+        const groceryIntent = parseGroceryRestockIntent(latestUserMsg);
+        if (groceryIntent.matched && groceryIntent.items.length > 0) {
+          if (request.bot.id === 'home-chef' && allowedToolNames.has('add_list_items')) {
+            toolCalls.push({
+              id: `tc_mock_grocery_${crypto.randomUUID().slice(0, 6)}`,
+              name: 'add_list_items',
+              arguments: {
+                kind: 'grocery_list',
+                items: groceryIntent.items,
+              },
+            });
+            overrideText = `[${request.bot.name} · ${request.spaceId}] Got it, ${displayName}! I updated the Shared Grocery List with ${groceryIntent.items.join(' and ')}.`;
+          } else if (
+            request.bot.handoffs.can_message.includes('home-chef') &&
+            allowedToolNames.has('handoff_to_bot')
+          ) {
+            toolCalls.push({
+              id: `tc_mock_handoff_grocery_${crypto.randomUUID().slice(0, 6)}`,
+              name: 'handoff_to_bot',
+              arguments: {
+                toBotId: 'home-chef',
+                subject: 'Add pantry restock items to Shared Grocery List',
+                body: `Add ${groceryIntent.items.join(' and ')} to the Shared Grocery List`,
+                spaceId: 'family:shared',
+              },
+            });
+            overrideText = `[${request.bot.name} · ${request.spaceId}] Got it, ${displayName}! I handed this off to Home Chef to add ${groceryIntent.items.join(' and ')} to the Shared Grocery List.`;
+          }
         }
       }
     }

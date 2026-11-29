@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   BookOpen,
   Brain,
+  Calendar,
   PanelRightClose,
   PanelRightOpen,
   RotateCcw,
@@ -13,6 +14,7 @@ import {
 import type {
   ArtifactUpdateSummary,
   BotWorkspace,
+  CalendarUpdateSummary,
   ChatMessage,
   FamilyMember,
   MemoryEntry,
@@ -32,11 +34,13 @@ interface BotWorkspacePanelProps {
   memories: MemoryEntry[];
   undoableActions: UndoableActionRef[];
   messageArtifactUpdates?: Record<string, ArtifactUpdateSummary[]>;
+  messageCalendarUpdates?: Record<string, CalendarUpdateSummary[]>;
   aclNotice: string | null;
   onSendMessage: (content: string) => Promise<void>;
   onAddMemory: (title: string, content: string) => Promise<void>;
   onUndoAction: (auditId: string) => Promise<void>;
   onOpenArtifact?: (artifactId: string) => void;
+  onOpenCalendar?: (eventId?: string) => void;
 }
 
 type InspectorTab = 'soul' | 'memory_md' | 'sqlite_memory';
@@ -51,11 +55,13 @@ export const BotWorkspacePanel: React.FC<BotWorkspacePanelProps> = ({
   memories,
   undoableActions,
   messageArtifactUpdates,
+  messageCalendarUpdates,
   aclNotice,
   onSendMessage,
   onAddMemory,
   onUndoAction,
   onOpenArtifact,
+  onOpenCalendar,
 }) => {
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
@@ -216,9 +222,11 @@ export const BotWorkspacePanel: React.FC<BotWorkspacePanelProps> = ({
                     </div>
                     <p className="whitespace-pre-wrap">{msg.content}</p>
                   </div>
-                  {!isUser && messageArtifactUpdates?.[msg.id]?.length ? (
+                  {!isUser &&
+                  (messageArtifactUpdates?.[msg.id]?.length ||
+                    messageCalendarUpdates?.[msg.id]?.length) ? (
                     <div className="mt-1.5 flex flex-wrap gap-1.5">
-                      {messageArtifactUpdates[msg.id]!.map((upd) => {
+                      {messageArtifactUpdates?.[msg.id]?.map((upd) => {
                         const changeSummary =
                           upd.addedItems.length > 0
                             ? upd.addedItems.map((item) => `+${item}`).join(', ')
@@ -235,6 +243,27 @@ export const BotWorkspacePanel: React.FC<BotWorkspacePanelProps> = ({
                             <ShoppingCart className="h-3 w-3 text-emerald-400" />
                             <span>
                               {upd.title} ({changeSummary}) · Open
+                            </span>
+                          </button>
+                        );
+                      })}
+                      {messageCalendarUpdates?.[msg.id]?.map((cal) => {
+                        const whenLabel = new Date(cal.startAt).toLocaleString([], {
+                          month: 'short',
+                          day: 'numeric',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        });
+                        return (
+                          <button
+                            key={`${msg.id}_cal_${cal.eventId}`}
+                            type="button"
+                            onClick={() => onOpenCalendar?.(cal.eventId)}
+                            className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] font-medium text-sky-200 transition hover:bg-sky-500/20"
+                          >
+                            <Calendar className="h-3 w-3 text-sky-400" />
+                            <span>
+                              Calendar Updated: {cal.title} ({whenLabel}) · Open
                             </span>
                           </button>
                         );

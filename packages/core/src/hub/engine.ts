@@ -80,10 +80,12 @@ export class FamilyOsHub {
   public readonly kioskManager: KioskManager;
   public readonly backupManager: BackupManager;
   public readonly server: HubServer;
+  private readonly clock: () => Date;
   private readonly automationTickIntervalMs: number;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: FamilyOsHubOptions = {}) {
+    this.clock = options.clock ?? (() => new Date());
     this.dataDir = options.dataDir ?? path.join(os.homedir(), '.family-os');
     this.automationTickIntervalMs = options.automationTickIntervalMs ?? 15_000;
     const dbPath = options.dbPath ?? path.join(this.dataDir, 'household.db');
@@ -318,6 +320,7 @@ export class FamilyOsHub {
     }
 
     this.seedStarterArtifactsIfEmpty();
+    this.seedStarterCalendarEventsIfEmpty();
 
     const sharedCtx: AccessContext = { member: mom, bot: scheduler, activeSpace: 'family:shared' };
     if (this.repository.listItems(sharedCtx).length > 0) {
@@ -589,5 +592,133 @@ export class FamilyOsHub {
         },
       }
     );
+  }
+
+  /**
+   * Seeds realistic demo calendar events across `family:shared`, `family:parents`,
+   * and `member:mom:private` relative to the current date when `calendar_events` is empty.
+   * Idempotent so existing DBs upgraded to v6 also receive starter calendar events cleanly.
+   */
+  seedStarterCalendarEventsIfEmpty(): void {
+    const existing = this.db.get<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM calendar_events');
+    if (Number(existing?.cnt ?? 0) > 0) {
+      return;
+    }
+
+    const mom = this.repository.getMember('mom');
+    const bots = this.botLoader.getManifestMap();
+    const scheduler = bots.get('scheduler');
+    const cfo = bots.get('household-cfo');
+    if (!mom || !scheduler || !cfo) {
+      return;
+    }
+
+    const baseNow = this.clock();
+    const makeWindow = (
+      dayOffset: number,
+      startHour: number,
+      startMin: number,
+      durationMinutes: number
+    ) => {
+      const start = new Date(
+        baseNow.getFullYear(),
+        baseNow.getMonth(),
+        baseNow.getDate() + dayOffset,
+        startHour,
+        startMin,
+        0,
+        0
+      );
+      const end = new Date(start.getTime() + durationMinutes * 60_000);
+      return { startAt: start.toISOString(), endAt: end.toISOString() };
+    };
+
+    const sharedCtx: AccessContext = { member: mom, bot: scheduler, activeSpace: 'family:shared' };
+    const sharedSeeds = [
+      {
+        title: 'Leo Soccer Practice',
+        ...makeWindow(0, 16, 30, 75),
+        category: 'sports' as const,
+        memberIds: ['leo', 'dad'],
+        location: 'Oak Park Field #2',
+        description: 'Bring blue jersey, shin guards, and water bottle.',
+      },
+      {
+        title: 'Family Taco Night',
+        ...makeWindow(0, 18, 15, 60),
+        category: 'family' as const,
+        memberIds: ['mom', 'dad', 'maya', 'leo'],
+        location: 'Kitchen',
+        description: 'Nut-free taco bar with black beans, avocado, and roasted corn.',
+      },
+      {
+        title: 'Maya Robotics Club',
+        ...makeWindow(1, 17, 0, 60),
+        category: 'school' as const,
+        memberIds: ['maya', 'mom'],
+        location: 'Lincoln High Lab B',
+        description: 'Team drivetrain test and Mom pickup at 6:00 PM.',
+      },
+      {
+        title: 'Dentist Checkup',
+        ...makeWindow(2, 15, 0, 60),
+        category: 'medical' as const,
+        memberIds: ['leo', 'mom'],
+        location: 'Bright Smile Dental',
+        description: 'Routine 6-month cleaning for Leo.',
+      },
+      {
+        title: 'Family Pizza & Movie Night',
+        ...makeWindow(4, 18, 30, 120),
+        category: 'family' as const,
+        memberIds: ['mom', 'dad', 'maya', 'leo'],
+        location: 'Living Room',
+        description: 'Homemade Margherita pizza and family movie pick.',
+      },
+      {
+        title: 'Saturday Morning Hike',
+        ...makeWindow(6, 9, 0, 150),
+        category: 'family' as const,
+        memberIds: ['mom', 'dad', 'maya', 'leo'],
+        location: 'Cedar Ridge Trailhead',
+        description: 'Pack trail snacks and extra water.',
+      },
+      {
+        title: 'Leo Soccer Scrimmage',
+        ...makeWindow(8, 16, 30, 75),
+        category: 'sports' as const,
+        memberIds: ['leo', 'dad', 'mom'],
+        location: 'Oak Park Field #2',
+        description: 'Friendly scrimmage against Eastside U10.',
+      },
+    ];
+
+    for (const seed of sharedSeeds) {
+      this.repository.createCalendarEvent(sharedCtx, {
+        ...seed,
+        source: 'local',
+      });
+    }
+
+    const parentsCtx: AccessContext = { member: mom, bot: cfo, activeSpace: 'family:parents' };
+    this.repository.createCalendarEvent(parentsCtx, {
+      title: 'Tax Advisor Review',
+      ...makeWindow(1, 11, 0, 60),
+      category: 'personal',
+      memberIds: ['mom', 'dad'],
+      location: 'Video Call (Private)',
+      description: 'Annual household tax projection and 529 contribution check.',
+      source: 'local',
+    });
+
+    this.repository.createCalendarEventForMember(mom, {
+      spaceId: 'member:mom:private',
+      title: 'Personal Wellness Reminder',
+      ...makeWindow(3, 13, 0, 45),
+      category: 'personal',
+      memberIds: ['mom'],
+      description: 'Quiet midday stretch & journal check-in.',
+      source: 'local',
+    });
   }
 }

@@ -327,40 +327,55 @@ export class KioskManager {
       "SELECT id, title, content, tags_json, updated_at FROM memory_entries WHERE space_id = 'family:shared' ORDER BY updated_at DESC LIMIT 30"
     );
 
-    // 4. Today's schedule (family calendar events only + shared items)
+    // 4. Today's schedule (single source of truth: calendar_events in family:shared + shared items)
     const todaySchedule: KioskDashboard['todaySchedule'] = [];
-    const schedulerBot = this.botLoader?.getManifestMap().get('scheduler');
-    if (this.connectorGateway && schedulerBot) {
-      const kioskMember = this.repository.getMember('kiosk') ?? requester;
-      const calRes = await this.connectorGateway.invokeConnectorTool(
-        {
-          member: { ...kioskMember, role: 'kiosk', allowedSpaces: ['family:shared'] },
-          bot: schedulerBot,
-          activeSpace: 'family:shared',
-        },
-        'calendar',
-        'list_events',
-        {},
-        { emitEvents: false }
-      );
-      if (calRes.outcome === 'allowed' && calRes.data && typeof calRes.data === 'object') {
-        const events = (calRes.data as { events?: Array<Record<string, unknown>> }).events ?? [];
-        for (const evt of events) {
-          // Only include family events (attenuated work busy blocks have no title)
-          if (evt.calendar === 'family' && typeof evt.title === 'string') {
-            const startStr = typeof evt.start === 'string' ? evt.start : '';
-            const timeLabel = startStr
-              ? new Date(startStr).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-              : 'Today';
-            todaySchedule.push({
-              id: String(evt.id ?? `cal_${todaySchedule.length}`),
-              title: evt.title,
-              timeLabel,
-              source: 'calendar',
-            });
-          }
-        }
-      }
+    const dayStart = new Date(
+      currentNow.getFullYear(),
+      currentNow.getMonth(),
+      currentNow.getDate(),
+      0,
+      0,
+      0,
+      0
+    ).toISOString();
+    const dayEnd = new Date(
+      currentNow.getFullYear(),
+      currentNow.getMonth(),
+      currentNow.getDate(),
+      23,
+      59,
+      59,
+      999
+    ).toISOString();
+
+    const todayEvents = this.db.all<{
+      id: string;
+      title: string;
+      start_at: string;
+      end_at: string;
+      all_day: number;
+    }>(
+      `SELECT id, title, start_at, end_at, all_day
+       FROM calendar_events
+       WHERE space_id = 'family:shared'
+         AND attenuated = 0
+         AND end_at > ?
+         AND start_at <= ?
+       ORDER BY all_day DESC, start_at ASC`,
+      [dayStart, dayEnd]
+    );
+
+    for (const evt of todayEvents) {
+      const timeLabel =
+        evt.all_day === 1
+          ? 'All Day'
+          : new Date(evt.start_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      todaySchedule.push({
+        id: evt.id,
+        title: evt.title,
+        timeLabel,
+        source: 'calendar',
+      });
     }
 
     for (const item of sharedItems) {

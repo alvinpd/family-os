@@ -385,6 +385,35 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_artifacts_updated ON artifacts(updated_at DESC);
     `,
   },
+  {
+    version: 6,
+    name: 'phase6_shared_family_calendar',
+    sql: `
+      CREATE TABLE IF NOT EXISTS calendar_events (
+        id TEXT PRIMARY KEY,
+        space_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT,
+        location TEXT,
+        start_at TEXT NOT NULL,
+        end_at TEXT NOT NULL,
+        all_day INTEGER NOT NULL DEFAULT 0,
+        member_ids_json TEXT NOT NULL DEFAULT '[]',
+        category TEXT NOT NULL DEFAULT 'family',
+        source TEXT NOT NULL DEFAULT 'local',
+        attenuated INTEGER NOT NULL DEFAULT 0,
+        created_by_member_id TEXT NOT NULL,
+        created_by_bot_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (space_id) REFERENCES spaces(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_calendar_events_space ON calendar_events(space_id);
+      CREATE INDEX IF NOT EXISTS idx_calendar_events_start ON calendar_events(start_at);
+      CREATE INDEX IF NOT EXISTS idx_calendar_events_end ON calendar_events(end_at);
+      CREATE INDEX IF NOT EXISTS idx_calendar_events_space_start ON calendar_events(space_id, start_at);
+    `,
+  },
 ];
 
 /**

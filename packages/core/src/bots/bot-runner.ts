@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {
+  CalendarEventCategorySchema,
   canMemberAccessBot,
   computeEffectiveSpaces,
   evaluateActionTier,
@@ -13,6 +14,9 @@ import {
   type ArtifactUpdateSummary,
   type BotManifest,
   type BotToolCall,
+  type CalendarEvent,
+  type CalendarEventCategory,
+  type CalendarUpdateSummary,
   type ChatMessage,
   type FamilyMember,
   type HouseholdItem,
@@ -27,6 +31,7 @@ import {
   type UsageLogEntry,
 } from '@family-os/shared';
 import type { HubEventBus } from '../automations/event-bus.js';
+import { parseCalendarIntent } from './calendar-intent.js';
 import { parseGroceryRestockIntent } from './grocery-intent.js';
 import type { BotWorkspaceLoader } from './workspace-loader.js';
 import type { LlmRouter, LlmToolDefinition } from '../llm/llm-router.js';
@@ -58,6 +63,10 @@ export interface ExecutedToolResult {
   artifacts?: Artifact[];
   artifactUpdate?: ArtifactUpdateSummary;
   artifactUpdates?: ArtifactUpdateSummary[];
+  calendarEvent?: CalendarEvent;
+  calendarEvents?: CalendarEvent[];
+  calendarUpdate?: CalendarUpdateSummary;
+  calendarUpdates?: CalendarUpdateSummary[];
 }
 
 export interface BotChatResult {
@@ -70,6 +79,7 @@ export interface BotChatResult {
   createdItems: HouseholdItem[];
   createdMemories: MemoryEntry[];
   artifactUpdates: ArtifactUpdateSummary[];
+  calendarUpdates: CalendarUpdateSummary[];
   undoableActions: UndoableActionRef[];
   usage?: UsageLogEntry;
   guardrailTriggered?: {
@@ -226,6 +236,51 @@ export const INTERNAL_BOT_TOOLS: LlmToolDefinition[] = [
         text: { type: 'string', description: 'Exact item text to match if itemId is omitted.' },
         checked: { type: 'boolean', description: 'Target checked state (omitted toggles current state).' },
       },
+    },
+  },
+  {
+    name: 'list_calendar_events',
+    description:
+      'Tier 0 read-only lookup of calendar events strictly scoped to the active household Space.',
+    parameters: {
+      type: 'object',
+      properties: {
+        from: { type: 'string', description: 'Optional ISO start datetime filter.' },
+        to: { type: 'string', description: 'Optional ISO end datetime filter.' },
+        memberId: { type: 'string', description: 'Optional family member ID filter.' },
+        category: {
+          type: 'string',
+          enum: ['family', 'school', 'sports', 'medical', 'work_busy', 'personal'],
+          description: 'Optional event category filter.',
+        },
+      },
+    },
+  },
+  {
+    name: 'create_calendar_event',
+    description:
+      'Tier 1 reversible write: schedule a calendar event in the active household Space (supports 1-tap undo).',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Event title.' },
+        startAt: { type: 'string', description: 'ISO 8601 start datetime.' },
+        endAt: { type: 'string', description: 'Optional ISO 8601 end datetime (defaults to 1 hour after startAt).' },
+        allDay: { type: 'boolean', description: 'Whether the event spans all day.' },
+        description: { type: 'string', description: 'Optional event notes or description.' },
+        location: { type: 'string', description: 'Optional event location.' },
+        memberIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Family member IDs attending or assigned (e.g. ["leo", "mom"]).',
+        },
+        category: {
+          type: 'string',
+          enum: ['family', 'school', 'sports', 'medical', 'work_busy', 'personal'],
+          description: 'Event category.',
+        },
+      },
+      required: ['title', 'startAt'],
     },
   },
 ];
@@ -391,6 +446,10 @@ export class BotRunner {
     // 3. Build system context strictly from SOUL.md, MEMORY.md, and PolicyRepository memories & artifacts
     const scopedMemories = this.repository.listMemoryEntries(ctx, false);
     const scopedArtifacts = this.repository.listArtifacts(ctx);
+    const scopedCalendarEvents = this.repository.listCalendarEvents(ctx, {
+      from: currentNow.toISOString(),
+      to: new Date(currentNow.getTime() + 14 * 86_400_000).toISOString(),
+    });
     const tutorHintMode =
       bot.id === 'tutor' &&
       (this.supervisionManager
@@ -416,6 +475,8 @@ export class BotRunner {
       effectiveSpaces,
       scopedMemories,
       scopedArtifacts,
+      scopedCalendarEvents,
+      currentNow,
       availableTools
     );
     if (tutorHintMode) {
@@ -437,18 +498,61 @@ export class BotRunner {
       messages: history,
       tools: availableTools,
       localOnly: input.localOnlyOverride,
+      now: currentNow,
     });
 
-    // 4b. Safety-net natural-language grocery capture for both live LLM and mock mode
+    // 4b. Safety-net natural-language calendar & grocery capture for both live LLM and mock mode
     const toolCallsToExecute: BotToolCall[] = [...completion.toolCalls];
     const availableToolNames = new Set(availableTools.map((t) => t.name));
+
+    const alreadyHandledCalendar = toolCallsToExecute.some(
+      (tc) => tc.name === 'create_calendar_event' || tc.name === 'list_calendar_events'
+    );
     const alreadyHandledGrocery = toolCallsToExecute.some(
       (tc) =>
         tc.name === 'add_list_items' ||
         (tc.name === 'handoff_to_bot' && tc.arguments?.toBotId === 'home-chef')
     );
 
-    if (!input.readOnly && bot.id !== 'tutor' && !alreadyHandledGrocery) {
+    let calendarIntentMatched = false;
+    if (!input.readOnly && bot.id === 'scheduler' && !alreadyHandledCalendar && !alreadyHandledGrocery) {
+      const parsedCalendar = parseCalendarIntent(input.content, currentNow, input.member.id);
+      if (parsedCalendar.matched) {
+        calendarIntentMatched = true;
+        if (
+          parsedCalendar.action === 'create' &&
+          availableToolNames.has('create_calendar_event')
+        ) {
+          toolCallsToExecute.push({
+            id: `tc_auto_cal_create_${crypto.randomUUID().slice(0, 6)}`,
+            name: 'create_calendar_event',
+            arguments: {
+              title: parsedCalendar.title,
+              startAt: parsedCalendar.startAt,
+              endAt: parsedCalendar.endAt,
+              allDay: parsedCalendar.allDay,
+              category: parsedCalendar.category,
+              memberIds: parsedCalendar.memberIds,
+              ...(parsedCalendar.location ? { location: parsedCalendar.location } : {}),
+            },
+          });
+        } else if (
+          parsedCalendar.action === 'list' &&
+          availableToolNames.has('list_calendar_events')
+        ) {
+          toolCallsToExecute.push({
+            id: `tc_auto_cal_list_${crypto.randomUUID().slice(0, 6)}`,
+            name: 'list_calendar_events',
+            arguments: {
+              from: parsedCalendar.from,
+              to: parsedCalendar.to,
+            },
+          });
+        }
+      }
+    }
+
+    if (!input.readOnly && bot.id !== 'tutor' && !alreadyHandledGrocery && !calendarIntentMatched) {
       const parsedGrocery = parseGroceryRestockIntent(input.content);
       if (parsedGrocery.matched && parsedGrocery.items.length > 0) {
         if (bot.id === 'home-chef' && availableToolNames.has('add_list_items')) {
@@ -485,6 +589,7 @@ export class BotRunner {
     const createdItems: HouseholdItem[] = [];
     const createdMemories: MemoryEntry[] = [];
     const artifactUpdates: ArtifactUpdateSummary[] = [];
+    const calendarUpdates: CalendarUpdateSummary[] = [];
     const undoableActions: UndoableActionRef[] = [];
 
     for (const call of toolCallsToExecute) {
@@ -502,6 +607,10 @@ export class BotRunner {
       if (toolResult.artifactUpdate) artifactUpdates.push(toolResult.artifactUpdate);
       if (toolResult.artifactUpdates?.length) {
         artifactUpdates.push(...toolResult.artifactUpdates);
+      }
+      if (toolResult.calendarUpdate) calendarUpdates.push(toolResult.calendarUpdate);
+      if (toolResult.calendarUpdates?.length) {
+        calendarUpdates.push(...toolResult.calendarUpdates);
       }
     }
 
@@ -567,6 +676,7 @@ export class BotRunner {
         provider: completion.provider,
         model: completion.model,
         artifactUpdates,
+        calendarUpdates,
         undoableActions,
       },
     });
@@ -581,6 +691,7 @@ export class BotRunner {
       createdItems,
       createdMemories,
       artifactUpdates,
+      calendarUpdates,
       undoableActions,
       usage: completion.usageLog,
       ...(guardrailTriggered ? { guardrailTriggered } : {}),
@@ -596,6 +707,8 @@ export class BotRunner {
     effectiveSpaces: SpaceId[],
     scopedMemories: MemoryEntry[],
     scopedArtifacts: Artifact[],
+    scopedCalendarEvents: CalendarEvent[],
+    currentNow: Date,
     availableTools: LlmToolDefinition[]
   ): string {
     const memoryBlock =
@@ -626,6 +739,21 @@ export class BotRunner {
             .join('\n')
         : '(No space-scoped household artifacts yet.)';
 
+    const calendarBlock =
+      scopedCalendarEvents.length > 0
+        ? scopedCalendarEvents
+            .slice(0, 15)
+            .map((evt) => {
+              const startStr = evt.allDay
+                ? new Date(evt.startAt).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }) + ' (All Day)'
+                : new Date(evt.startAt).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+              const loc = evt.location ? ` @ ${evt.location}` : '';
+              const members = evt.memberIds.length > 0 ? ` [${evt.memberIds.join(', ')}]` : '';
+              return `- [${evt.spaceId}] ${startStr}: ${evt.title}${loc}${members} (${evt.category})`;
+            })
+            .join('\n')
+        : '(No upcoming space-scoped calendar events in the next 14 days.)';
+
     const guardrailBlock =
       guardrails.length > 0 ? guardrails.map((r) => `- ${r}`).join('\n') : '- None';
 
@@ -644,6 +772,16 @@ export class BotRunner {
     if (toolNames.has('toggle_list_item')) {
       toolGuidance.push('- Use `toggle_list_item` (Tier 1 reversible) to check or uncheck checklist/grocery items.');
     }
+    if (toolNames.has('list_calendar_events')) {
+      toolGuidance.push(
+        '- Use `list_calendar_events` (Tier 0) to read upcoming calendar events strictly within EffectiveSpaces.'
+      );
+    }
+    if (toolNames.has('create_calendar_event')) {
+      toolGuidance.push(
+        '- Use `create_calendar_event` (Tier 1 reversible with 1-tap undo) whenever a family member asks to schedule, add, or book a household event or appointment.'
+      );
+    }
     if (toolNames.has('handoff_to_bot') && bot.id !== 'home-chef' && bot.handoffs.can_message.includes('home-chef')) {
       toolGuidance.push(
         '- When a family member asks to restock groceries or mentions running out of pantry/kitchen items (e.g. "no more milk and coffee", "we\'re out of eggs"), immediately delegate to Home Chef via `handoff_to_bot` (`toBotId: "home-chef"`, `spaceId: "family:shared"`).'
@@ -659,6 +797,7 @@ export class BotRunner {
       '## Active Zero-Leakage Session',
       `- Member: ${member.displayName} (id=${member.id}, role=${member.role})`,
       `- EffectiveSpaces: ${effectiveSpaces.join(', ')}`,
+      `- Current Local Time: ${currentNow.toISOString()} (${currentNow.toLocaleString()})`,
       '- You MUST operate strictly within EffectiveSpaces and never claim access to other spaces.',
       '',
       '## Guardrails',
@@ -669,10 +808,13 @@ export class BotRunner {
       '',
       '## Space-Scoped Household Artifacts',
       artifactBlock,
+      '',
+      '## Space-Scoped Upcoming Calendar (Next 14 Days)',
+      calendarBlock,
     ];
 
     if (toolGuidance.length > 0) {
-      lines.push('', '## Artifact & Handoff Tool Guidance', ...toolGuidance);
+      lines.push('', '## Calendar, Artifact & Handoff Tool Guidance', ...toolGuidance);
     }
 
     return lines.join('\n');
@@ -710,7 +852,12 @@ export class BotRunner {
       };
     }
 
-    if (runtime.readOnly && call.name !== 'search_memory' && call.name !== 'read_artifact') {
+    if (
+      runtime.readOnly &&
+      call.name !== 'search_memory' &&
+      call.name !== 'read_artifact' &&
+      call.name !== 'list_calendar_events'
+    ) {
       return {
         toolCallId: call.id,
         toolName: call.name,
@@ -761,6 +908,7 @@ export class BotRunner {
           outcome: 'executed',
           summary: `Handed off to ${toBotId} (depth=${res.message.depth}, space=${targetSpace}): ${res.botReply.content}`,
           artifactUpdates: res.artifactUpdates,
+          calendarUpdates: res.calendarUpdates,
           undoableActions: res.undoableActions,
         };
       } catch (err) {
@@ -1160,6 +1308,252 @@ export class BotRunner {
           summary: err instanceof Error ? err.message : 'Could not toggle list item.',
         };
       }
+    }
+
+    // Tier 0: list_calendar_events
+    if (call.name === 'list_calendar_events') {
+      const decision = evaluateActionTier({
+        member: ctx.member,
+        bot: ctx.bot,
+        activeSpace: ctx.activeSpace,
+        actionName: 'list_calendar_events',
+        riskTier: 0,
+      });
+
+      if (!decision.allowed) {
+        const audit = this.repository.recordAudit({
+          actorMemberId: ctx.member.id,
+          botId: ctx.bot.id,
+          spaceId: ctx.activeSpace,
+          action: 'tool:list_calendar_events',
+          outcome: 'denied',
+          riskTier: 0,
+          reason: decision.reason,
+        });
+        return {
+          toolCallId: call.id,
+          toolName: call.name,
+          riskTier: 0,
+          outcome: 'denied',
+          summary: `Blocked list_calendar_events: ${decision.reason}`,
+          auditId: audit.id,
+        };
+      }
+
+      const from =
+        typeof args.from === 'string' && args.from.trim() ? args.from.trim() : undefined;
+      const to = typeof args.to === 'string' && args.to.trim() ? args.to.trim() : undefined;
+      const memberId =
+        typeof args.memberId === 'string' && args.memberId.trim()
+          ? args.memberId.trim()
+          : undefined;
+      const parsedCat = CalendarEventCategorySchema.safeParse(args.category);
+      const category: CalendarEventCategory | undefined = parsedCat.success
+        ? parsedCat.data
+        : undefined;
+
+      const events = this.repository.listCalendarEvents(ctx, {
+        from,
+        to,
+        memberId,
+        category,
+      });
+
+      const audit = this.repository.recordAudit({
+        actorMemberId: ctx.member.id,
+        botId: ctx.bot.id,
+        spaceId: ctx.activeSpace,
+        action: 'tool:list_calendar_events',
+        outcome: 'allowed',
+        riskTier: 0,
+        reason: `Listed ${events.length} calendar event(s) in "${ctx.activeSpace}".`,
+        metadata: { from: from ?? null, to: to ?? null, memberId: memberId ?? null, count: events.length },
+      });
+
+      const summary =
+        events.length === 0
+          ? `No events scheduled in ${ctx.activeSpace} for that window.`
+          : events
+              .slice(0, 10)
+              .map((evt) => {
+                const when = evt.allDay
+                  ? `${new Date(evt.startAt).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })} (All Day)`
+                  : new Date(evt.startAt).toLocaleString([], {
+                      weekday: 'short',
+                      month: 'short',
+                      day: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    });
+                return `${when} — ${evt.title}${evt.location ? ` (${evt.location})` : ''}`;
+              })
+              .join('\n');
+
+      return {
+        toolCallId: call.id,
+        toolName: call.name,
+        riskTier: 0,
+        outcome: 'executed',
+        summary,
+        auditId: audit.id,
+        calendarEvent: events[0],
+        calendarEvents: events,
+      };
+    }
+
+    // Tier 1: create_calendar_event (reversible write + 1-tap undo)
+    if (call.name === 'create_calendar_event') {
+      const decision = evaluateActionTier({
+        member: ctx.member,
+        bot: ctx.bot,
+        activeSpace: ctx.activeSpace,
+        actionName: 'create_calendar_event',
+        riskTier: 1,
+      });
+
+      const title = String(args.title ?? 'Family Event').trim() || 'Family Event';
+
+      if (decision.requiresApproval) {
+        return await this.createApprovalCardForTool(ctx, call, {
+          title: `Approve Calendar Event: ${title}`,
+          question: `Schedule "${title}" in ${ctx.activeSpace}?`,
+          details: `Requested by ${ctx.member.displayName} via ${ctx.bot.name}.`,
+          riskTier: 1,
+          target: decision.approvalTarget ?? 'parents:either',
+        });
+      }
+
+      if (!decision.allowed) {
+        const audit = this.repository.recordAudit({
+          actorMemberId: ctx.member.id,
+          botId: ctx.bot.id,
+          spaceId: ctx.activeSpace,
+          action: 'tool:create_calendar_event',
+          outcome: 'denied',
+          riskTier: 1,
+          reason: decision.reason,
+        });
+        return {
+          toolCallId: call.id,
+          toolName: call.name,
+          riskTier: 1,
+          outcome: 'denied',
+          summary: `Denied create_calendar_event: ${decision.reason}`,
+          auditId: audit.id,
+        };
+      }
+
+      const rawStart =
+        typeof args.startAt === 'string' && Number.isFinite(Date.parse(args.startAt))
+          ? new Date(args.startAt)
+          : this.clock();
+      const allDay = Boolean(args.allDay);
+      const startAt = allDay
+        ? new Date(
+            rawStart.getFullYear(),
+            rawStart.getMonth(),
+            rawStart.getDate(),
+            0,
+            0,
+            0,
+            0
+          ).toISOString()
+        : rawStart.toISOString();
+
+      let endAt: string;
+      if (
+        typeof args.endAt === 'string' &&
+        Number.isFinite(Date.parse(args.endAt)) &&
+        Date.parse(args.endAt) > Date.parse(startAt)
+      ) {
+        endAt = new Date(args.endAt).toISOString();
+      } else if (allDay) {
+        endAt = new Date(
+          rawStart.getFullYear(),
+          rawStart.getMonth(),
+          rawStart.getDate(),
+          23,
+          59,
+          59,
+          999
+        ).toISOString();
+      } else {
+        endAt = new Date(Date.parse(startAt) + 3_600_000).toISOString();
+      }
+
+      const parsedCat = CalendarEventCategorySchema.safeParse(args.category);
+      const category: CalendarEventCategory = parsedCat.success ? parsedCat.data : 'family';
+      const memberIds = Array.isArray(args.memberIds)
+        ? args.memberIds.map(String).filter(Boolean)
+        : ctx.member.role !== 'kiosk'
+          ? [ctx.member.id]
+          : [];
+      const description =
+        typeof args.description === 'string' && args.description.trim()
+          ? args.description.trim()
+          : undefined;
+      const location =
+        typeof args.location === 'string' && args.location.trim()
+          ? args.location.trim()
+          : undefined;
+
+      const { event, auditEntry } = this.repository.createCalendarEventWithAudit(ctx, {
+        title,
+        description,
+        location,
+        startAt,
+        endAt,
+        allDay,
+        memberIds,
+        category,
+        source: 'scheduler_bot',
+      });
+
+      this.eventSink?.emitSpaceEvent({
+        type: 'calendar.updated',
+        spaceId: event.spaceId,
+        payload: {
+          action: 'created',
+          event,
+          auditId: auditEntry.id,
+        },
+      });
+
+      const calendarUpdate: CalendarUpdateSummary = {
+        eventId: event.id,
+        title: event.title,
+        startAt: event.startAt,
+        endAt: event.endAt,
+        spaceId: event.spaceId,
+      };
+
+      const startLabel = event.allDay
+        ? new Date(event.startAt).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }) + ' (All Day)'
+        : new Date(event.startAt).toLocaleString([], {
+            weekday: 'short',
+            month: 'short',
+            day: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+          });
+
+      return {
+        toolCallId: call.id,
+        toolName: call.name,
+        riskTier: 1,
+        outcome: 'executed',
+        summary: `Scheduled "${event.title}" for ${startLabel} in ${event.spaceId} (Tier 1 reversible — 1-tap undo available).`,
+        auditId: auditEntry.id,
+        calendarEvent: event,
+        calendarUpdate,
+        undoable: {
+          auditId: auditEntry.id,
+          action: 'calendar:create',
+          label: `Undo event "${event.title}"`,
+          spaceId: event.spaceId,
+          undone: false,
+        },
+      };
     }
 
     // Tier 0: search_memory

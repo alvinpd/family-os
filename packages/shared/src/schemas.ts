@@ -367,6 +367,9 @@ export const BotToolNameSchema = z.enum([
   'create_item',
   'request_approval',
   'handoff_to_bot',
+  'add_list_items',
+  'toggle_list_item',
+  'read_artifact',
 ]);
 export type BotToolName = z.infer<typeof BotToolNameSchema>;
 
@@ -431,6 +434,7 @@ export const RealtimeEventTypeSchema = z.enum([
   'item.updated',
   'item.needs_you',
   'memory.changed',
+  'artifact.updated',
   'automation.triggered',
   'suggestion.updated',
   'vault.updated',
@@ -874,3 +878,102 @@ export const BackupRestoreResultSchema = z.object({
   restoredAt: z.string().datetime(),
 });
 export type BackupRestoreResult = z.infer<typeof BackupRestoreResultSchema>;
+
+// ============================================================================
+// Phase 5: Space-Scoped Household Artifacts (Grocery List, Meal Plan, Checklists, Notes)
+// ============================================================================
+
+export const ArtifactKindSchema = z.enum(['grocery_list', 'meal_plan', 'checklist', 'note']);
+export type ArtifactKind = z.infer<typeof ArtifactKindSchema>;
+
+export const ChecklistItemSchema = z.object({
+  id: z.string().min(1),
+  text: z.string().min(1),
+  category: z.string().min(1).optional(),
+  quantity: z.string().min(1).optional(),
+  checked: z.boolean().default(false),
+  addedBy: z.string().min(1),
+  addedAt: z.string().datetime(),
+});
+export type ChecklistItem = z.infer<typeof ChecklistItemSchema>;
+
+export const MealPlanDaySchema = z.object({
+  day: z.string().min(1),
+  meal: z.string().min(1),
+  notes: z.string().optional(),
+});
+export type MealPlanDay = z.infer<typeof MealPlanDaySchema>;
+
+export const ArtifactContentSchema = z.object({
+  items: z.array(ChecklistItemSchema).optional(),
+  markdown: z.string().optional(),
+  days: z.array(MealPlanDaySchema).optional(),
+});
+export type ArtifactContent = z.infer<typeof ArtifactContentSchema>;
+
+export const ArtifactSchema = z.object({
+  id: z.string().min(1),
+  spaceId: SpaceIdSchema,
+  kind: ArtifactKindSchema,
+  title: z.string().min(1),
+  ownerBotId: z.string().min(1),
+  content: ArtifactContentSchema,
+  version: z.number().int().min(1).default(1),
+  updatedByMemberId: z.string().min(1),
+  updatedByBotId: z.string().nullable().optional(),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+});
+export type Artifact = z.infer<typeof ArtifactSchema>;
+
+export const ArtifactUpdateSummarySchema = z.object({
+  artifactId: z.string().min(1),
+  spaceId: SpaceIdSchema,
+  title: z.string().min(1),
+  kind: ArtifactKindSchema,
+  addedItems: z.array(z.string()).default([]),
+  dedupedItems: z.array(z.string()).optional(),
+  toggledItems: z.array(z.string()).optional(),
+  viaBotId: z.string().optional(),
+});
+export type ArtifactUpdateSummary = z.infer<typeof ArtifactUpdateSummarySchema>;
+
+export const ArtifactCreateInputSchema = z.object({
+  spaceId: SpaceIdSchema,
+  kind: ArtifactKindSchema,
+  title: z.string().min(1),
+  ownerBotId: z.string().min(1).optional(),
+  content: ArtifactContentSchema.optional(),
+  markdown: z.string().optional(),
+});
+export type ArtifactCreateInput = z.infer<typeof ArtifactCreateInputSchema>;
+
+export const ArtifactUpdateInputSchema = z.object({
+  title: z.string().min(1).optional(),
+  content: ArtifactContentSchema.optional(),
+  markdown: z.string().optional(),
+});
+export type ArtifactUpdateInput = z.infer<typeof ArtifactUpdateInputSchema>;
+
+export const ArtifactItemInputSchema = z.union([
+  z.string().min(1),
+  z.object({
+    text: z.string().min(1),
+    category: z.string().min(1).optional(),
+    quantity: z.string().min(1).optional(),
+  }),
+]);
+export type ArtifactItemInput = z.infer<typeof ArtifactItemInputSchema>;
+
+export const ArtifactAddItemsInputSchema = z.object({
+  items: z.array(ArtifactItemInputSchema).min(1),
+});
+export type ArtifactAddItemsInput = z.infer<typeof ArtifactAddItemsInputSchema>;
+
+export const ArtifactUpdateItemInputSchema = z.object({
+  checked: z.boolean().optional(),
+  text: z.string().min(1).optional(),
+  quantity: z.string().nullable().optional(),
+  category: z.string().nullable().optional(),
+});
+export type ArtifactUpdateItemInput = z.infer<typeof ArtifactUpdateItemInputSchema>;

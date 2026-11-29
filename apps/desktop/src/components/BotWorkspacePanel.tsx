@@ -7,9 +7,11 @@ import {
   RotateCcw,
   Send,
   Shield,
+  ShoppingCart,
   Sparkles,
 } from 'lucide-react';
 import type {
+  ArtifactUpdateSummary,
   BotWorkspace,
   ChatMessage,
   FamilyMember,
@@ -29,10 +31,12 @@ interface BotWorkspacePanelProps {
   messages: ChatMessage[];
   memories: MemoryEntry[];
   undoableActions: UndoableActionRef[];
+  messageArtifactUpdates?: Record<string, ArtifactUpdateSummary[]>;
   aclNotice: string | null;
   onSendMessage: (content: string) => Promise<void>;
   onAddMemory: (title: string, content: string) => Promise<void>;
   onUndoAction: (auditId: string) => Promise<void>;
+  onOpenArtifact?: (artifactId: string) => void;
 }
 
 type InspectorTab = 'soul' | 'memory_md' | 'sqlite_memory';
@@ -46,10 +50,12 @@ export const BotWorkspacePanel: React.FC<BotWorkspacePanelProps> = ({
   messages,
   memories,
   undoableActions,
+  messageArtifactUpdates,
   aclNotice,
   onSendMessage,
   onAddMemory,
   onUndoAction,
+  onOpenArtifact,
 }) => {
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
@@ -210,6 +216,31 @@ export const BotWorkspacePanel: React.FC<BotWorkspacePanelProps> = ({
                     </div>
                     <p className="whitespace-pre-wrap">{msg.content}</p>
                   </div>
+                  {!isUser && messageArtifactUpdates?.[msg.id]?.length ? (
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {messageArtifactUpdates[msg.id]!.map((upd) => {
+                        const changeSummary =
+                          upd.addedItems.length > 0
+                            ? upd.addedItems.map((item) => `+${item}`).join(', ')
+                            : upd.toggledItems?.length
+                              ? `toggled ${upd.toggledItems.join(', ')}`
+                              : 'updated';
+                        return (
+                          <button
+                            key={`${msg.id}_${upd.artifactId}`}
+                            type="button"
+                            onClick={() => onOpenArtifact?.(upd.artifactId)}
+                            className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-200 transition hover:bg-emerald-500/20"
+                          >
+                            <ShoppingCart className="h-3 w-3 text-emerald-400" />
+                            <span>
+                              {upd.title} ({changeSummary}) · Open
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
                 </div>
               );
             })

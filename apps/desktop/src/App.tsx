@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  Artifact,
+  ArtifactUpdateSummary,
   BotWorkspace,
   ChatMessage,
   ChildLimits,
@@ -24,6 +26,7 @@ import {
 } from './api/hubClient';
 import { TopBar } from './components/TopBar';
 import { LeftRail, type NavSection } from './components/LeftRail';
+import { ArtifactsPanel } from './components/ArtifactsPanel';
 import { BotWorkspacePanel } from './components/BotWorkspacePanel';
 import { ItemsInboxPanel } from './components/ItemsInboxPanel';
 import { SettingsPairingPanel } from './components/SettingsPairingPanel';
@@ -72,6 +75,11 @@ export const App: React.FC = () => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [memories, setMemories] = useState<MemoryEntry[]>([]);
   const [items, setItems] = useState<HouseholdItem[]>([]);
+  const [artifacts, setArtifacts] = useState<Artifact[]>([]);
+  const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
+  const [messageArtifactUpdates, setMessageArtifactUpdates] = useState<
+    Record<string, ArtifactUpdateSummary[]>
+  >({});
   const [openSuggestionsCount, setOpenSuggestionsCount] = useState(0);
   const [undoableActions, setUndoableActions] = useState<UndoableActionRef[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
@@ -161,6 +169,20 @@ export const App: React.FC = () => {
     return bootstrap.spaces.filter((s) => allowed.has(s.id));
   }, [bootstrap, activeMember]);
 
+  const refreshArtifacts = useCallback(
+    async (memberIdOverride?: string) => {
+      const targetMemberId = memberIdOverride ?? bootstrap?.activeMemberId;
+      if (!targetMemberId) return;
+      try {
+        const nextArtifacts = await hubClient.listArtifacts(targetMemberId);
+        setArtifacts(nextArtifacts);
+      } catch {
+        setArtifacts([]);
+      }
+    },
+    [bootstrap?.activeMemberId]
+  );
+
   const loadSpaceData = useCallback(async () => {
     if (!bootstrap || !activeMember) return;
     const { activeMemberId, activeSpaceId } = bootstrap;
@@ -179,6 +201,8 @@ export const App: React.FC = () => {
       }
       return;
     }
+
+    void refreshArtifacts(activeMemberId);
 
     if (activeMember.role === 'child') {
       try {
@@ -250,7 +274,7 @@ export const App: React.FC = () => {
       setMessages([]);
       setMemories([]);
     }
-  }, [bootstrap, activeMember, activeBotId, forceKiosk]);
+  }, [bootstrap, activeMember, activeBotId, forceKiosk, refreshArtifacts]);
 
   useEffect(() => {
     void loadSpaceData();
@@ -310,6 +334,13 @@ export const App: React.FC = () => {
           void loadBootstrap('kiosk', 'family:shared');
           return;
         }
+        if (event.type === 'artifact.updated') {
+          void refreshArtifacts(bootstrap.activeMemberId);
+          if (activeMember?.role === 'kiosk' || forceKiosk) {
+            void loadSpaceData();
+          }
+          return;
+        }
         if (event.spaceId && event.spaceId !== bootstrap.activeSpaceId) return;
 
         if (event.type === 'chat.message') {
@@ -318,8 +349,18 @@ export const App: React.FC = () => {
             userMessage?: ChatMessage;
             botReply?: ChatMessage;
             message?: ChatMessage;
+            artifactUpdates?: ArtifactUpdateSummary[];
           };
+          if (payload.artifactUpdates?.length) {
+            void refreshArtifacts(bootstrap.activeMemberId);
+          }
           if (payload.botId && payload.botId !== activeBotId) return;
+          if (payload.botReply?.id && payload.artifactUpdates?.length) {
+            setMessageArtifactUpdates((prev) => ({
+              ...prev,
+              [payload.botReply!.id]: payload.artifactUpdates!,
+            }));
+          }
           setMessages((prev) => {
             const ids = new Set(prev.map((m) => m.id));
             const next = [...prev];
@@ -348,7 +389,7 @@ export const App: React.FC = () => {
     });
 
     return disconnect;
-  }, [bootstrap, activeBotId, loadSpaceData, loadBootstrap]);
+  }, [bootstrap, activeBotId, activeMember?.role, forceKiosk, loadSpaceData, loadBootstrap, refreshArtifacts]);
 
   const handleClaimPairing = async (code: string, deviceLabel?: string) => {
     await hubClient.claimPairingInvite(code, deviceLabel);
@@ -445,6 +486,13 @@ export const App: React.FC = () => {
     if (res.undoableActions?.length) {
       setUndoableActions((prev) => [...res.undoableActions, ...prev].slice(0, 8));
     }
+    if (res.artifactUpdates?.length) {
+      setMessageArtifactUpdates((prev) => ({
+        ...prev,
+        [res.botReply.id]: res.artifactUpdates!,
+      }));
+      void refreshArtifacts();
+    }
     if (res.createdItems?.length || res.createdMemories?.length) {
       void loadSpaceData();
     }
@@ -456,8 +504,14 @@ export const App: React.FC = () => {
     setUndoableActions((prev) =>
       prev.map((u) => (u.auditId === auditId ? { ...u, undone: true } : u))
     );
+    void refreshArtifacts();
     void loadSpaceData();
   };
+
+  const handleOpenArtifact = useCallback((artifactId: string) => {
+    setSelectedArtifactId(artifactId);
+    setActiveSection('artifacts');
+  }, []);
 
   const handleAddMemory = async (title: string, content: string) => {
     if (!bootstrap) return;
@@ -494,6 +548,15 @@ export const App: React.FC = () => {
     );
     setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
   };
+
+  const uncheckedGroceryCount = useMemo(() => {
+    return artifacts
+      .filter((art) => art.kind === 'grocery_list')
+      .reduce(
+        (sum, art) => sum + (art.content.items ?? []).filter((item) => !item.checked).length,
+        0
+      );
+  }, [artifacts]);
 
   if (pairCode || needsManualPair) {
     return (
@@ -545,13 +608,19 @@ export const App: React.FC = () => {
         activeBotId={activeBotId}
         workspace={botWorkspace}
         items={items}
+        artifacts={artifacts}
+        selectedArtifactId={selectedArtifactId}
+        uncheckedGroceryCount={uncheckedGroceryCount}
         messages={messages}
         memories={memories}
         undoableActions={undoableActions}
+        messageArtifactUpdates={messageArtifactUpdates}
         aclNotice={aclNotice}
         canSwitchToDesktop={!isPairedMobile && !isNarrowViewport}
         onSelectSpace={handleSelectSpace}
         onSelectBot={handleSelectBot}
+        onSelectArtifact={setSelectedArtifactId}
+        onRefreshArtifacts={refreshArtifacts}
         onSendMessage={handleSendMessage}
         onAddMemory={handleAddMemory}
         onApproveAsk={handleApproveAsk}
@@ -692,6 +761,7 @@ export const App: React.FC = () => {
           activeBotId={activeBotId}
           activeSection={activeSection}
           needsYouCount={needsYouCount}
+          uncheckedGroceryCount={uncheckedGroceryCount}
           openSuggestionsCount={openSuggestionsCount}
           onSelectSpace={handleSelectSpace}
           onSelectBot={handleSelectBot}
@@ -707,10 +777,12 @@ export const App: React.FC = () => {
               messages={messages}
               memories={memories}
               undoableActions={undoableActions}
+              messageArtifactUpdates={messageArtifactUpdates}
               aclNotice={aclNotice}
               onSendMessage={handleSendMessage}
               onAddMemory={handleAddMemory}
               onUndoAction={handleUndoAction}
+              onOpenArtifact={handleOpenArtifact}
             />
           )}
 
@@ -721,6 +793,19 @@ export const App: React.FC = () => {
               items={items}
               hasConfiguredPin={Boolean(activeMember.hasPin)}
               onApproveAsk={handleApproveAsk}
+            />
+          )}
+
+          {activeSection === 'artifacts' && (
+            <ArtifactsPanel
+              member={activeMember}
+              permittedSpaces={permittedSpaces}
+              activeSpaceId={bootstrap.activeSpaceId}
+              artifacts={artifacts}
+              selectedArtifactId={selectedArtifactId}
+              onSelectArtifact={setSelectedArtifactId}
+              onArtifactsChanged={refreshArtifacts}
+              onUndoAction={handleUndoAction}
             />
           )}
 

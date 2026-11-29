@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import {
   resolveMemberPermittedSpaces,
+  type ArtifactUpdateSummary,
   type ChatMessage,
   type FamilyMember,
   type InterBotEnvelope,
@@ -10,6 +11,7 @@ import {
   type PolicyDecision,
   type RealtimeEventType,
   type SpaceId,
+  type UndoableActionRef,
 } from '@family-os/shared';
 import type { BotChatResult } from '../bots/bot-runner.js';
 import type { BotWorkspaceLoader } from '../bots/workspace-loader.js';
@@ -71,6 +73,8 @@ export interface InterBotSendResult {
   decision: PolicyDecision;
   botReply: ChatMessage;
   itemComment?: ItemComment;
+  artifactUpdates?: ArtifactUpdateSummary[];
+  undoableActions?: UndoableActionRef[];
 }
 
 /**
@@ -233,6 +237,8 @@ export class InterBotOrchestrator {
         decision,
         botReply: result.botReply,
         itemComment,
+        artifactUpdates: result.artifactUpdates,
+        undoableActions: result.undoableActions,
       };
     } catch (err) {
       const reason = err instanceof Error ? err.message : 'Inter-bot execution failed.';

@@ -8,6 +8,7 @@ import type {
   SpaceId,
   UsageLogEntry,
 } from '@family-os/shared';
+import { parseGroceryRestockIntent } from '../bots/grocery-intent.js';
 import type { PolicyRepository } from '../repository/policy-repository.js';
 import type { SecretStore, StoredProviderConfig } from '../secrets/secret-store.js';
 
@@ -662,6 +663,8 @@ export class LlmRouter {
     const lower = latestUserMsg.toLowerCase();
     const toolCalls: BotToolCall[] = [];
     const allowedToolNames = new Set((request.tools ?? []).map((t) => t.name));
+    let overrideText: string | null = null;
+    const displayName = request.memberDisplayName ?? request.memberId;
 
     // Deterministic intent detection for structured internal tools
     if (
@@ -745,11 +748,58 @@ export class LlmRouter {
           body: detail,
         },
       });
+    } else if (
+      allowedToolNames.has('read_artifact') &&
+      /(?:show|what(?:'s| is)\s+on|read|check)\s+(?:the\s+)?(?:shared\s+)?(?:grocery|groceries|meal\s*plan|checklist|bills)\b/i.test(
+        lower
+      )
+    ) {
+      const kind = /meal\s*plan/i.test(lower)
+        ? 'meal_plan'
+        : /checklist|bills/i.test(lower)
+          ? 'checklist'
+          : 'grocery_list';
+      toolCalls.push({
+        id: `tc_mock_read_art_${crypto.randomUUID().slice(0, 6)}`,
+        name: 'read_artifact',
+        arguments: { kind },
+      });
+    } else if (request.bot.id !== 'tutor') {
+      const groceryIntent = parseGroceryRestockIntent(latestUserMsg);
+      if (groceryIntent.matched && groceryIntent.items.length > 0) {
+        if (request.bot.id === 'home-chef' && allowedToolNames.has('add_list_items')) {
+          toolCalls.push({
+            id: `tc_mock_grocery_${crypto.randomUUID().slice(0, 6)}`,
+            name: 'add_list_items',
+            arguments: {
+              kind: 'grocery_list',
+              items: groceryIntent.items,
+            },
+          });
+          overrideText = `[${request.bot.name} · ${request.spaceId}] Got it, ${displayName}! I updated the Shared Grocery List with ${groceryIntent.items.join(' and ')}.`;
+        } else if (
+          request.bot.handoffs.can_message.includes('home-chef') &&
+          allowedToolNames.has('handoff_to_bot')
+        ) {
+          toolCalls.push({
+            id: `tc_mock_handoff_grocery_${crypto.randomUUID().slice(0, 6)}`,
+            name: 'handoff_to_bot',
+            arguments: {
+              toBotId: 'home-chef',
+              subject: 'Add pantry restock items to Shared Grocery List',
+              body: `Add ${groceryIntent.items.join(' and ')} to the Shared Grocery List`,
+              spaceId: 'family:shared',
+            },
+          });
+          overrideText = `[${request.bot.name} · ${request.spaceId}] Got it, ${displayName}! I handed this off to Home Chef to add ${groceryIntent.items.join(' and ')} to the Shared Grocery List.`;
+        }
+      }
     }
 
-    const displayName = request.memberDisplayName ?? request.memberId;
     let text: string;
-    if (request.bot.id === 'tutor') {
+    if (overrideText) {
+      text = overrideText;
+    } else if (request.bot.id === 'tutor') {
       text = `Great question, ${displayName}! Let's work through it step by step (Socratic mode — hints only): what is the first known fact or clue in "${latestUserMsg.slice(0, 80)}"?`;
     } else if (request.bot.id === 'household-cfo') {
       text = `[Parents-Only · ${request.spaceId}] Noted for ${displayName}: "${latestUserMsg.slice(0, 80)}". All financial movements remain gated behind Tier 2/3 Needs You approvals.`;

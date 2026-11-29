@@ -7,6 +7,11 @@ import {
   NeedsYouTargetSchema,
   type AccessContext,
   type ActionRiskTier,
+  type Artifact,
+  type ArtifactItemInput,
+  type ArtifactKind,
+  type ArtifactUpdateSummary,
+  type BotManifest,
   type BotToolCall,
   type ChatMessage,
   type FamilyMember,
@@ -22,6 +27,7 @@ import {
   type UsageLogEntry,
 } from '@family-os/shared';
 import type { HubEventBus } from '../automations/event-bus.js';
+import { parseGroceryRestockIntent } from './grocery-intent.js';
 import type { BotWorkspaceLoader } from './workspace-loader.js';
 import type { LlmRouter, LlmToolDefinition } from '../llm/llm-router.js';
 import type { InterBotOrchestrator } from '../orchestration/inter-bot-orchestrator.js';
@@ -44,9 +50,14 @@ export interface ExecutedToolResult {
   summary: string;
   auditId?: string;
   undoable?: UndoableActionRef;
+  undoableActions?: UndoableActionRef[];
   item?: HouseholdItem;
   memory?: MemoryEntry;
   memories?: MemoryEntry[];
+  artifact?: Artifact;
+  artifacts?: Artifact[];
+  artifactUpdate?: ArtifactUpdateSummary;
+  artifactUpdates?: ArtifactUpdateSummary[];
 }
 
 export interface BotChatResult {
@@ -58,6 +69,7 @@ export interface BotChatResult {
   toolResults: ExecutedToolResult[];
   createdItems: HouseholdItem[];
   createdMemories: MemoryEntry[];
+  artifactUpdates: ArtifactUpdateSummary[];
   undoableActions: UndoableActionRef[];
   usage?: UsageLogEntry;
   guardrailTriggered?: {
@@ -157,6 +169,63 @@ export const INTERNAL_BOT_TOOLS: LlmToolDefinition[] = [
         itemId: { type: 'string', description: 'Optional linked HouseholdItem ID to update with progress comments.' },
       },
       required: ['toBotId', 'subject', 'body'],
+    },
+  },
+  {
+    name: 'read_artifact',
+    description:
+      'Tier 0 read-only lookup of Space-scoped Household Artifacts (grocery_list, meal_plan, checklist, note).',
+    parameters: {
+      type: 'object',
+      properties: {
+        artifactId: { type: 'string', description: 'Optional exact artifact ID to read.' },
+        kind: {
+          type: 'string',
+          enum: ['grocery_list', 'meal_plan', 'checklist', 'note'],
+          description: 'Optional artifact kind to look up in the active Space.',
+        },
+      },
+    },
+  },
+  {
+    name: 'add_list_items',
+    description:
+      'Tier 1 reversible write: add one or more items to a Space-scoped grocery_list or checklist artifact with case-insensitive deduplication and 1-tap undo.',
+    parameters: {
+      type: 'object',
+      properties: {
+        artifactId: { type: 'string', description: 'Optional exact artifact ID. Omit to target by kind.' },
+        kind: {
+          type: 'string',
+          enum: ['grocery_list', 'checklist'],
+          description: 'Artifact kind when artifactId is omitted (defaults to grocery_list).',
+        },
+        items: {
+          type: 'array',
+          description: 'Items to add (strings or { text, category?, quantity? } objects).',
+          items: { type: 'string' },
+        },
+      },
+      required: ['items'],
+    },
+  },
+  {
+    name: 'toggle_list_item',
+    description:
+      'Tier 1 reversible write: check or uncheck an item in a Space-scoped grocery_list or checklist artifact (supports 1-tap undo).',
+    parameters: {
+      type: 'object',
+      properties: {
+        artifactId: { type: 'string', description: 'Optional exact artifact ID.' },
+        kind: {
+          type: 'string',
+          enum: ['grocery_list', 'checklist'],
+          description: 'Artifact kind when artifactId is omitted (defaults to grocery_list).',
+        },
+        itemId: { type: 'string', description: 'Item ID to update.' },
+        text: { type: 'string', description: 'Exact item text to match if itemId is omitted.' },
+        checked: { type: 'boolean', description: 'Target checked state (omitted toggles current state).' },
+      },
     },
   },
 ];
@@ -319,30 +388,14 @@ export class BotRunner {
       }
     }
 
-    // 3. Build system context strictly from SOUL.md, MEMORY.md, and PolicyRepository memories
+    // 3. Build system context strictly from SOUL.md, MEMORY.md, and PolicyRepository memories & artifacts
     const scopedMemories = this.repository.listMemoryEntries(ctx, false);
+    const scopedArtifacts = this.repository.listArtifacts(ctx);
     const tutorHintMode =
       bot.id === 'tutor' &&
       (this.supervisionManager
         ? this.supervisionManager.isTutorHintModeActive(input.member)
         : isTutorHintModeRequired(input.member.role));
-
-    let systemPrompt = this.buildSystemPrompt(
-      workspace.soulMd,
-      workspace.memoryMd,
-      bot.guardrails.rules,
-      input.member,
-      effectiveSpaces,
-      scopedMemories
-    );
-    if (tutorHintMode) {
-      systemPrompt = `${systemPrompt}\n\n${buildTutorHintSystemPolicy(input.member)}`;
-    }
-
-    const history = this.repository.listMessages(ctx, 20).map((m) => ({
-      role: (m.senderType === 'member' ? 'user' : 'assistant') as 'user' | 'assistant',
-      content: m.content,
-    }));
 
     // Enforce code-level tool allowlist for Tutor & manifest-configured allowed_tools
     let availableTools = input.readOnly ? [] : INTERNAL_BOT_TOOLS;
@@ -353,6 +406,26 @@ export class BotRunner {
       const manifestAllowed = new Set(bot.guardrails.allowed_tools);
       availableTools = availableTools.filter((t) => manifestAllowed.has(t.name));
     }
+
+    let systemPrompt = this.buildSystemPrompt(
+      bot,
+      workspace.soulMd,
+      workspace.memoryMd,
+      bot.guardrails.rules,
+      input.member,
+      effectiveSpaces,
+      scopedMemories,
+      scopedArtifacts,
+      availableTools
+    );
+    if (tutorHintMode) {
+      systemPrompt = `${systemPrompt}\n\n${buildTutorHintSystemPolicy(input.member)}`;
+    }
+
+    const history = this.repository.listMessages(ctx, 20).map((m) => ({
+      role: (m.senderType === 'member' ? 'user' : 'assistant') as 'user' | 'assistant',
+      content: m.content,
+    }));
 
     // 4. Invoke Multi-Provider LLM Router
     const completion = await this.llmRouter.complete({
@@ -366,13 +439,55 @@ export class BotRunner {
       localOnly: input.localOnlyOverride,
     });
 
+    // 4b. Safety-net natural-language grocery capture for both live LLM and mock mode
+    const toolCallsToExecute: BotToolCall[] = [...completion.toolCalls];
+    const availableToolNames = new Set(availableTools.map((t) => t.name));
+    const alreadyHandledGrocery = toolCallsToExecute.some(
+      (tc) =>
+        tc.name === 'add_list_items' ||
+        (tc.name === 'handoff_to_bot' && tc.arguments?.toBotId === 'home-chef')
+    );
+
+    if (!input.readOnly && bot.id !== 'tutor' && !alreadyHandledGrocery) {
+      const parsedGrocery = parseGroceryRestockIntent(input.content);
+      if (parsedGrocery.matched && parsedGrocery.items.length > 0) {
+        if (bot.id === 'home-chef' && availableToolNames.has('add_list_items')) {
+          toolCallsToExecute.push({
+            id: `tc_auto_grocery_${crypto.randomUUID().slice(0, 6)}`,
+            name: 'add_list_items',
+            arguments: {
+              kind: 'grocery_list',
+              items: parsedGrocery.items,
+            },
+          });
+        } else if (
+          bot.handoffs.can_message.includes('home-chef') &&
+          availableToolNames.has('handoff_to_bot') &&
+          (input.handoffDepth ?? 0) === 0 &&
+          this.botLoader.getManifestMap().has('home-chef')
+        ) {
+          toolCallsToExecute.push({
+            id: `tc_auto_handoff_${crypto.randomUUID().slice(0, 6)}`,
+            name: 'handoff_to_bot',
+            arguments: {
+              toBotId: 'home-chef',
+              subject: 'Add pantry restock items to Shared Grocery List',
+              body: `Add ${parsedGrocery.items.join(' and ')} to the Shared Grocery List (original request: "${input.content}")`,
+              spaceId: 'family:shared',
+            },
+          });
+        }
+      }
+    }
+
     // 5. Evaluate and execute structured tool calls gated by evaluateActionTier
     const toolResults: ExecutedToolResult[] = [];
     const createdItems: HouseholdItem[] = [];
     const createdMemories: MemoryEntry[] = [];
+    const artifactUpdates: ArtifactUpdateSummary[] = [];
     const undoableActions: UndoableActionRef[] = [];
 
-    for (const call of completion.toolCalls) {
+    for (const call of toolCallsToExecute) {
       const toolResult = await this.executeToolCall(ctx, call, {
         handoffDepth: input.handoffDepth ?? 0,
         readOnly: input.readOnly ?? false,
@@ -381,6 +496,13 @@ export class BotRunner {
       if (toolResult.item) createdItems.push(toolResult.item);
       if (toolResult.memory) createdMemories.push(toolResult.memory);
       if (toolResult.undoable) undoableActions.push(toolResult.undoable);
+      if (toolResult.undoableActions?.length) {
+        undoableActions.push(...toolResult.undoableActions);
+      }
+      if (toolResult.artifactUpdate) artifactUpdates.push(toolResult.artifactUpdate);
+      if (toolResult.artifactUpdates?.length) {
+        artifactUpdates.push(...toolResult.artifactUpdates);
+      }
     }
 
     // 6. Compose final assistant reply incorporating tool execution outcomes + Tutor hint filter
@@ -444,6 +566,7 @@ export class BotRunner {
         botReply,
         provider: completion.provider,
         model: completion.model,
+        artifactUpdates,
         undoableActions,
       },
     });
@@ -457,6 +580,7 @@ export class BotRunner {
       toolResults,
       createdItems,
       createdMemories,
+      artifactUpdates,
       undoableActions,
       usage: completion.usageLog,
       ...(guardrailTriggered ? { guardrailTriggered } : {}),
@@ -464,12 +588,15 @@ export class BotRunner {
   }
 
   private buildSystemPrompt(
+    bot: { id: string; handoffs: { can_message: string[] } },
     soulMd: string,
     memoryMd: string,
     guardrails: string[],
     member: FamilyMember,
     effectiveSpaces: SpaceId[],
-    scopedMemories: MemoryEntry[]
+    scopedMemories: MemoryEntry[],
+    scopedArtifacts: Artifact[],
+    availableTools: LlmToolDefinition[]
   ): string {
     const memoryBlock =
       scopedMemories.length > 0
@@ -479,10 +606,51 @@ export class BotRunner {
             .join('\n')
         : '(No space-scoped SQLite memories yet.)';
 
+    const artifactBlock =
+      scopedArtifacts.length > 0
+        ? scopedArtifacts
+            .slice(0, 12)
+            .map((art) => {
+              if (art.content.items) {
+                const unchecked = art.content.items
+                  .filter((i) => !i.checked)
+                  .map((i) => i.text)
+                  .slice(0, 10);
+                return `- [${art.spaceId}] ${art.title} (${art.kind}, id=${art.id}): ${unchecked.length > 0 ? unchecked.join(', ') : '(all items checked)'}`;
+              }
+              if (art.content.days) {
+                return `- [${art.spaceId}] ${art.title} (${art.kind}, id=${art.id}): ${art.content.days.map((d) => `${d.day}: ${d.meal}`).slice(0, 5).join('; ')}`;
+              }
+              return `- [${art.spaceId}] ${art.title} (${art.kind}, id=${art.id})`;
+            })
+            .join('\n')
+        : '(No space-scoped household artifacts yet.)';
+
     const guardrailBlock =
       guardrails.length > 0 ? guardrails.map((r) => `- ${r}`).join('\n') : '- None';
 
-    return [
+    const toolNames = new Set(availableTools.map((t) => t.name));
+    const toolGuidance: string[] = [];
+    if (toolNames.has('read_artifact')) {
+      toolGuidance.push('- Use `read_artifact` (Tier 0) to inspect Household Artifacts (grocery_list, meal_plan, checklist, note).');
+    }
+    if (toolNames.has('add_list_items')) {
+      toolGuidance.push(
+        bot.id === 'home-chef'
+          ? '- When a family member says they are out of groceries or pantry staples (e.g. "no more milk and coffee"), immediately call `add_list_items` with `kind: "grocery_list"` and the item names.'
+          : '- Use `add_list_items` (Tier 1 reversible) to append items to a checklist or grocery_list artifact.'
+      );
+    }
+    if (toolNames.has('toggle_list_item')) {
+      toolGuidance.push('- Use `toggle_list_item` (Tier 1 reversible) to check or uncheck checklist/grocery items.');
+    }
+    if (toolNames.has('handoff_to_bot') && bot.id !== 'home-chef' && bot.handoffs.can_message.includes('home-chef')) {
+      toolGuidance.push(
+        '- When a family member asks to restock groceries or mentions running out of pantry/kitchen items (e.g. "no more milk and coffee", "we\'re out of eggs"), immediately delegate to Home Chef via `handoff_to_bot` (`toBotId: "home-chef"`, `spaceId: "family:shared"`).'
+      );
+    }
+
+    const lines = [
       soulMd.trim(),
       '',
       '## Bot Working Memory (MEMORY.md)',
@@ -498,7 +666,16 @@ export class BotRunner {
       '',
       '## Space-Scoped Household Memory (SQLite)',
       memoryBlock,
-    ].join('\n');
+      '',
+      '## Space-Scoped Household Artifacts',
+      artifactBlock,
+    ];
+
+    if (toolGuidance.length > 0) {
+      lines.push('', '## Artifact & Handoff Tool Guidance', ...toolGuidance);
+    }
+
+    return lines.join('\n');
   }
 
   private async executeToolCall(
@@ -533,7 +710,7 @@ export class BotRunner {
       };
     }
 
-    if (runtime.readOnly && call.name !== 'search_memory') {
+    if (runtime.readOnly && call.name !== 'search_memory' && call.name !== 'read_artifact') {
       return {
         toolCallId: call.id,
         toolName: call.name,
@@ -583,6 +760,8 @@ export class BotRunner {
           riskTier: 1,
           outcome: 'executed',
           summary: `Handed off to ${toBotId} (depth=${res.message.depth}, space=${targetSpace}): ${res.botReply.content}`,
+          artifactUpdates: res.artifactUpdates,
+          undoableActions: res.undoableActions,
         };
       } catch (err) {
         return {
@@ -591,6 +770,394 @@ export class BotRunner {
           riskTier: 2,
           outcome: 'denied',
           summary: `Handoff to ${toBotId} denied: ${err instanceof Error ? err.message : 'Access denied'}`,
+        };
+      }
+    }
+
+    // Tier 0: read_artifact
+    if (call.name === 'read_artifact') {
+      const decision = evaluateActionTier({
+        member: ctx.member,
+        bot: ctx.bot,
+        activeSpace: ctx.activeSpace,
+        actionName: 'read_artifact',
+        riskTier: 0,
+      });
+
+      if (!decision.allowed) {
+        const audit = this.repository.recordAudit({
+          actorMemberId: ctx.member.id,
+          botId: ctx.bot.id,
+          spaceId: ctx.activeSpace,
+          action: 'tool:read_artifact',
+          outcome: 'denied',
+          riskTier: 0,
+          reason: decision.reason,
+        });
+        return {
+          toolCallId: call.id,
+          toolName: call.name,
+          riskTier: 0,
+          outcome: 'denied',
+          summary: `Blocked read_artifact: ${decision.reason}`,
+          auditId: audit.id,
+        };
+      }
+
+      const artifactId =
+        typeof args.artifactId === 'string' && args.artifactId.trim()
+          ? args.artifactId.trim()
+          : undefined;
+      const kind =
+        args.kind === 'grocery_list' ||
+        args.kind === 'meal_plan' ||
+        args.kind === 'checklist' ||
+        args.kind === 'note'
+          ? (args.kind as ArtifactKind)
+          : undefined;
+
+      let matched: Artifact[] = [];
+      if (artifactId) {
+        const found = this.repository.getArtifact(ctx, artifactId);
+        if (found) matched = [found];
+      } else if (kind) {
+        const found = this.repository.findArtifactByKind(ctx, kind);
+        if (found) matched = [found];
+      } else {
+        matched = this.repository.listArtifacts(ctx);
+      }
+
+      const audit = this.repository.recordAudit({
+        actorMemberId: ctx.member.id,
+        botId: ctx.bot.id,
+        spaceId: ctx.activeSpace,
+        action: 'tool:read_artifact',
+        outcome: 'allowed',
+        riskTier: 0,
+        reason: `Read ${matched.length} artifact(s) in "${ctx.activeSpace}".`,
+        metadata: { artifactId: artifactId ?? null, kind: kind ?? null, count: matched.length },
+      });
+
+      const summary =
+        matched.length === 0
+          ? `No matching artifacts found in ${ctx.activeSpace}.`
+          : matched
+              .map((art) => {
+                if (art.content.items) {
+                  const unchecked = art.content.items.filter((i) => !i.checked);
+                  const checkedCount = art.content.items.length - unchecked.length;
+                  const listPreview =
+                    unchecked.length > 0 ? unchecked.map((i) => i.text).join(', ') : 'none remaining';
+                  return `${art.title} (${art.spaceId}): ${listPreview}${checkedCount > 0 ? ` [${checkedCount} checked]` : ''}`;
+                }
+                if (art.content.days) {
+                  return `${art.title} (${art.spaceId}): ${art.content.days.map((d) => `${d.day}: ${d.meal}`).join(' | ')}`;
+                }
+                return `${art.title} (${art.spaceId}): ${(art.content.markdown ?? '').slice(0, 120)}`;
+              })
+              .join('\n');
+
+      return {
+        toolCallId: call.id,
+        toolName: call.name,
+        riskTier: 0,
+        outcome: 'executed',
+        summary,
+        auditId: audit.id,
+        artifact: matched[0],
+        artifacts: matched,
+      };
+    }
+
+    // Tier 1: add_list_items (reversible write + 1-tap undo)
+    if (call.name === 'add_list_items') {
+      const decision = evaluateActionTier({
+        member: ctx.member,
+        bot: ctx.bot,
+        activeSpace: ctx.activeSpace,
+        actionName: 'add_list_items',
+        riskTier: 1,
+      });
+
+      const rawItemsInput = Array.isArray(args.items)
+        ? args.items
+        : typeof args.item === 'string' && args.item.trim()
+          ? [args.item.trim()]
+          : [];
+      const normalizedInputs: ArtifactItemInput[] = [];
+      for (const entry of rawItemsInput) {
+        if (typeof entry === 'string' && entry.trim()) {
+          normalizedInputs.push(entry.trim());
+        } else if (entry && typeof entry === 'object') {
+          const obj = entry as Record<string, unknown>;
+          if (typeof obj.text === 'string' && obj.text.trim()) {
+            normalizedInputs.push({
+              text: obj.text.trim(),
+              ...(typeof obj.category === 'string' && obj.category.trim()
+                ? { category: obj.category.trim() }
+                : {}),
+              ...(typeof obj.quantity === 'string' && obj.quantity.trim()
+                ? { quantity: obj.quantity.trim() }
+                : {}),
+            });
+          }
+        }
+      }
+
+      const previewLabel = normalizedInputs
+        .map((i) => (typeof i === 'string' ? i : i.text))
+        .join(', ');
+
+      if (decision.requiresApproval) {
+        return await this.createApprovalCardForTool(ctx, call, {
+          title: `Approve List Update: ${previewLabel || 'Items'}`,
+          question: `Add ${previewLabel || 'items'} to list in ${ctx.activeSpace}?`,
+          details: `Requested by ${ctx.member.displayName} via ${ctx.bot.name}.`,
+          riskTier: 1,
+          target: decision.approvalTarget ?? 'parents:either',
+        });
+      }
+
+      if (!decision.allowed) {
+        const audit = this.repository.recordAudit({
+          actorMemberId: ctx.member.id,
+          botId: ctx.bot.id,
+          spaceId: ctx.activeSpace,
+          action: 'tool:add_list_items',
+          outcome: 'denied',
+          riskTier: 1,
+          reason: decision.reason,
+        });
+        return {
+          toolCallId: call.id,
+          toolName: call.name,
+          riskTier: 1,
+          outcome: 'denied',
+          summary: `Denied add_list_items: ${decision.reason}`,
+          auditId: audit.id,
+        };
+      }
+
+      const artifactId =
+        typeof args.artifactId === 'string' && args.artifactId.trim()
+          ? args.artifactId.trim()
+          : undefined;
+      const targetKind: 'grocery_list' | 'checklist' =
+        args.kind === 'checklist' ? 'checklist' : 'grocery_list';
+
+      let target = artifactId
+        ? this.repository.getArtifact(ctx, artifactId)
+        : this.repository.findArtifactByKind(ctx, targetKind);
+
+      if (!target) {
+        if (artifactId) {
+          return {
+            toolCallId: call.id,
+            toolName: call.name,
+            riskTier: 1,
+            outcome: 'denied',
+            summary: `Artifact "${artifactId}" was not found in active space ${ctx.activeSpace}.`,
+          };
+        }
+        target = this.repository.createArtifact(ctx, {
+          kind: targetKind,
+          title: targetKind === 'grocery_list' ? 'Shared Grocery List' : 'Shared Checklist',
+          ownerBotId: ctx.bot.id,
+          updatedByBotId: ctx.bot.id,
+        });
+      }
+
+      const addResult = this.repository.addArtifactItemsWithAudit(
+        ctx,
+        target.id,
+        normalizedInputs,
+        {
+          addedBy: `${ctx.bot.name} · ${ctx.member.displayName}`,
+          updatedByBotId: ctx.bot.id,
+        }
+      );
+
+      const addedTexts = addResult.addedItems.map((i) => i.text);
+      if (addResult.addedItems.length > 0) {
+        this.eventSink?.emitSpaceEvent({
+          type: 'artifact.updated',
+          spaceId: addResult.artifact.spaceId,
+          payload: {
+            action: 'items_added',
+            artifact: addResult.artifact,
+            addedItems: addedTexts,
+            dedupedItems: addResult.dedupedItems,
+            auditId: addResult.auditEntry?.id,
+          },
+        });
+      }
+
+      const artifactUpdate: ArtifactUpdateSummary = {
+        artifactId: addResult.artifact.id,
+        spaceId: addResult.artifact.spaceId,
+        title: addResult.artifact.title,
+        kind: addResult.artifact.kind,
+        addedItems: addedTexts,
+        ...(addResult.dedupedItems.length > 0 ? { dedupedItems: addResult.dedupedItems } : {}),
+        viaBotId: ctx.bot.id,
+      };
+
+      const summaryParts: string[] = [];
+      if (addedTexts.length > 0) {
+        summaryParts.push(
+          `Added ${addedTexts.join(', ')} to "${addResult.artifact.title}" in ${addResult.artifact.spaceId} (Tier 1 reversible — 1-tap undo available).`
+        );
+      }
+      if (addResult.dedupedItems.length > 0) {
+        summaryParts.push(
+          `Already on "${addResult.artifact.title}": ${addResult.dedupedItems.join(', ')}.`
+        );
+      }
+      if (summaryParts.length === 0) {
+        summaryParts.push(`No new items added to "${addResult.artifact.title}".`);
+      }
+
+      return {
+        toolCallId: call.id,
+        toolName: call.name,
+        riskTier: 1,
+        outcome: 'executed',
+        summary: summaryParts.join(' '),
+        auditId: addResult.auditEntry?.id,
+        artifact: addResult.artifact,
+        artifactUpdate,
+        ...(addResult.auditEntry
+          ? {
+              undoable: {
+                auditId: addResult.auditEntry.id,
+                action: 'artifacts:add_items',
+                label: `Undo adding ${addedTexts.join(', ')} to "${addResult.artifact.title}"`,
+                spaceId: addResult.artifact.spaceId,
+                undone: false,
+              },
+            }
+          : {}),
+      };
+    }
+
+    // Tier 1: toggle_list_item (reversible write + 1-tap undo)
+    if (call.name === 'toggle_list_item') {
+      const decision = evaluateActionTier({
+        member: ctx.member,
+        bot: ctx.bot,
+        activeSpace: ctx.activeSpace,
+        actionName: 'toggle_list_item',
+        riskTier: 1,
+      });
+
+      const lookup =
+        (typeof args.itemId === 'string' && args.itemId.trim()) ||
+        (typeof args.text === 'string' && args.text.trim()) ||
+        '';
+
+      if (decision.requiresApproval) {
+        return await this.createApprovalCardForTool(ctx, call, {
+          title: `Approve List Toggle: ${lookup || 'Item'}`,
+          question: `Toggle item "${lookup}" in ${ctx.activeSpace}?`,
+          riskTier: 1,
+          target: decision.approvalTarget ?? 'parents:either',
+        });
+      }
+
+      if (!decision.allowed) {
+        const audit = this.repository.recordAudit({
+          actorMemberId: ctx.member.id,
+          botId: ctx.bot.id,
+          spaceId: ctx.activeSpace,
+          action: 'tool:toggle_list_item',
+          outcome: 'denied',
+          riskTier: 1,
+          reason: decision.reason,
+        });
+        return {
+          toolCallId: call.id,
+          toolName: call.name,
+          riskTier: 1,
+          outcome: 'denied',
+          summary: `Denied toggle_list_item: ${decision.reason}`,
+          auditId: audit.id,
+        };
+      }
+
+      const artifactId =
+        typeof args.artifactId === 'string' && args.artifactId.trim()
+          ? args.artifactId.trim()
+          : undefined;
+      const targetKind: 'grocery_list' | 'checklist' =
+        args.kind === 'checklist' ? 'checklist' : 'grocery_list';
+      const target = artifactId
+        ? this.repository.getArtifact(ctx, artifactId)
+        : this.repository.findArtifactByKind(ctx, targetKind);
+
+      if (!target) {
+        return {
+          toolCallId: call.id,
+          toolName: call.name,
+          riskTier: 1,
+          outcome: 'denied',
+          summary: `No ${targetKind} artifact found in ${ctx.activeSpace}.`,
+        };
+      }
+
+      try {
+        const toggleResult = this.repository.toggleArtifactItemWithAudit(
+          ctx,
+          target.id,
+          lookup,
+          typeof args.checked === 'boolean' ? { checked: args.checked } : undefined,
+          { updatedByBotId: ctx.bot.id }
+        );
+
+        this.eventSink?.emitSpaceEvent({
+          type: 'artifact.updated',
+          spaceId: toggleResult.artifact.spaceId,
+          payload: {
+            action: 'item_toggled',
+            artifact: toggleResult.artifact,
+            item: toggleResult.item,
+            auditId: toggleResult.auditEntry.id,
+          },
+        });
+
+        const artifactUpdate: ArtifactUpdateSummary = {
+          artifactId: toggleResult.artifact.id,
+          spaceId: toggleResult.artifact.spaceId,
+          title: toggleResult.artifact.title,
+          kind: toggleResult.artifact.kind,
+          addedItems: [],
+          toggledItems: [toggleResult.item.text],
+          viaBotId: ctx.bot.id,
+        };
+
+        return {
+          toolCallId: call.id,
+          toolName: call.name,
+          riskTier: 1,
+          outcome: 'executed',
+          summary: `Marked "${toggleResult.item.text}" as ${toggleResult.item.checked ? 'checked' : 'unchecked'} on "${toggleResult.artifact.title}" (Tier 1 reversible).`,
+          auditId: toggleResult.auditEntry.id,
+          artifact: toggleResult.artifact,
+          artifactUpdate,
+          undoable: {
+            auditId: toggleResult.auditEntry.id,
+            action: 'artifacts:update_item',
+            label: `Undo toggle "${toggleResult.item.text}"`,
+            spaceId: toggleResult.artifact.spaceId,
+            undone: false,
+          },
+        };
+      } catch (err) {
+        return {
+          toolCallId: call.id,
+          toolName: call.name,
+          riskTier: 1,
+          outcome: 'denied',
+          summary: err instanceof Error ? err.message : 'Could not toggle list item.',
         };
       }
     }

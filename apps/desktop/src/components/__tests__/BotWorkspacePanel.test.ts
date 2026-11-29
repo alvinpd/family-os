@@ -150,4 +150,46 @@ describe('BotWorkspacePanel inspector sidebar toggle', () => {
     expect(html).toContain('Access denied by Space ACL.');
     expect(html).not.toContain(INSPECTOR_SIDEBAR_ID);
   });
+
+  it('renders clickable Artifact Updated chips under bot replies when messageArtifactUpdates is supplied', () => {
+    const html = renderToStaticMarkup(
+      React.createElement(BotWorkspacePanel, {
+        member: mockMember,
+        activeSpaceId: 'family:shared',
+        workspace: mockWorkspace,
+        messages: [
+          ...mockMessages,
+          {
+            id: 'msg-bot-1',
+            spaceId: 'family:shared',
+            botId: 'scheduler',
+            senderType: 'bot',
+            senderId: 'scheduler',
+            content: 'Handed off to Home Chef to add Milk and Coffee.',
+            createdAt: '2026-11-29T08:01:00.000Z',
+          },
+        ],
+        memories: mockMemories,
+        undoableActions: [],
+        messageArtifactUpdates: {
+          'msg-bot-1': [
+            {
+              artifactId: 'art_grocery_1',
+              spaceId: 'family:shared',
+              title: 'Shared Grocery List',
+              kind: 'grocery_list',
+              addedItems: ['Milk', 'Coffee'],
+              viaBotId: 'home-chef',
+            },
+          ],
+        },
+        aclNotice: null,
+        onSendMessage: async () => {},
+        onAddMemory: async () => {},
+        onUndoAction: async () => {},
+        onOpenArtifact: () => {},
+      })
+    );
+    expect(html).toContain('Shared Grocery List (+Milk, +Coffee) · Open');
+  });
 });

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,6 +7,7 @@ import {
   canMemberAccessBot,
   type AccessContext,
   type BotManifest,
+  type ChecklistItem,
   type FamilyMember,
   type SpaceId,
 } from '@family-os/shared';
@@ -315,6 +317,8 @@ export class FamilyOsHub {
       return;
     }
 
+    this.seedStarterArtifactsIfEmpty();
+
     const sharedCtx: AccessContext = { member: mom, bot: scheduler, activeSpace: 'family:shared' };
     if (this.repository.listItems(sharedCtx).length > 0) {
       return;
@@ -477,5 +481,113 @@ export class FamilyOsHub {
     }
 
     this.kioskManager.seedDefaultKioskDataIfEmpty();
+  }
+
+  /**
+   * Seeds starter Household Artifacts (Shared Grocery List, Weekly Meal Plan,
+   * and Parents-Only Monthly Bills Checklist) when the artifacts table is empty.
+   */
+  seedStarterArtifactsIfEmpty(): void {
+    const existing = this.db.get<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM artifacts');
+    if (Number(existing?.cnt ?? 0) > 0) {
+      return;
+    }
+
+    const mom = this.repository.getMember('mom');
+    const bots = this.botLoader.getManifestMap();
+    const homeChef = bots.get('home-chef');
+    const cfo = bots.get('household-cfo');
+    if (!mom || !homeChef || !cfo) {
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const makeItem = (
+      text: string,
+      category: string,
+      addedBy: string
+    ): ChecklistItem => ({
+      id: `itm_${crypto.randomUUID().slice(0, 8)}`,
+      text,
+      category,
+      checked: false,
+      addedBy,
+      addedAt: now,
+    });
+
+    this.repository.createArtifact(
+      { member: mom, bot: homeChef, activeSpace: 'family:shared' },
+      {
+        kind: 'grocery_list',
+        title: 'Shared Grocery List',
+        ownerBotId: 'home-chef',
+        updatedByBotId: 'home-chef',
+        content: {
+          items: [
+            makeItem('Oat milk', 'Dairy & Alt', 'Home Chef'),
+            makeItem('Honeycrisp apples', 'Produce', 'Home Chef'),
+            makeItem('Broccoli florets', 'Produce', 'Home Chef'),
+            makeItem('Sourdough bread', 'Bakery', 'Home Chef'),
+          ],
+        },
+      }
+    );
+
+    this.repository.createArtifact(
+      { member: mom, bot: homeChef, activeSpace: 'family:shared' },
+      {
+        kind: 'meal_plan',
+        title: 'Weekly Meal Plan',
+        ownerBotId: 'home-chef',
+        updatedByBotId: 'home-chef',
+        content: {
+          days: [
+            {
+              day: 'Monday',
+              meal: 'Sheet-Pan Lemon Herb Chicken & Veggies',
+              notes: 'Nut-free, served with roasted broccoli and rice.',
+            },
+            {
+              day: 'Tuesday',
+              meal: '20-Minute Veggie Stir-Fry & Tofu',
+              notes: 'Quick weeknight prep before soccer pickup.',
+            },
+            {
+              day: 'Wednesday',
+              meal: 'Hearty Lentil & Tomato Soup with Sourdough',
+              notes: 'Warm & ready after Wednesday practice.',
+            },
+            {
+              day: 'Thursday',
+              meal: 'Baked Salmon, Sweet Potatoes & Green Beans',
+              notes: 'Allergy-safe family dinner.',
+            },
+            {
+              day: 'Friday',
+              meal: 'Homemade Margherita Pizza Night',
+              notes: 'Leo & Maya build-your-own toppings.',
+            },
+          ],
+        },
+      }
+    );
+
+    this.repository.createArtifact(
+      { member: mom, bot: cfo, activeSpace: 'family:parents' },
+      {
+        kind: 'checklist',
+        title: 'Monthly Bills Checklist',
+        ownerBotId: 'household-cfo',
+        updatedByBotId: 'household-cfo',
+        content: {
+          items: [
+            makeItem('Mortgage autopay (1st of month)', 'Housing', 'Household CFO'),
+            makeItem('Electric & Gas utility', 'Utilities', 'Household CFO'),
+            makeItem('Fiber internet', 'Utilities', 'Household CFO'),
+            makeItem('Home Warranty renewal ($540)', 'Insurance', 'Household CFO'),
+          ],
+        },
+      }
+    );
   }
 }

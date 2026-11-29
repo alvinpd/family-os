@@ -1,5 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
+  Artifact,
+  ArtifactContent,
+  ArtifactItemInput,
+  ArtifactKind,
+  ArtifactUpdateSummary,
   Automation,
   AutomationCreateInput,
   AutomationRun,
@@ -11,6 +16,7 @@ import type {
   BotManifest,
   BotWorkspace,
   ChatMessage,
+  ChecklistItem,
   ChildLimits,
   ChildLimitsUpdateInput,
   Chore,
@@ -109,6 +115,7 @@ export interface BotChatResponse {
   effectiveSpaces: SpaceId[];
   createdItems: HouseholdItem[];
   createdMemories: MemoryEntry[];
+  artifactUpdates?: ArtifactUpdateSummary[];
   undoableActions: UndoableActionRef[];
 }
 
@@ -412,9 +419,145 @@ export class HubClient {
   async undoAuditAction(
     memberId: string,
     auditId: string
-  ): Promise<{ undone: boolean; auditId: string; resourceType: 'memory' | 'item'; deletedResourceId: string }> {
+  ): Promise<{
+    undone: boolean;
+    auditId: string;
+    resourceType: 'memory' | 'item' | 'artifact';
+    deletedResourceId: string;
+    artifact?: Artifact;
+  }> {
     return hubFetch(this.hubUrl, `/api/audit/${auditId}/undo`, {
       method: 'POST',
+      memberId,
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Space-Scoped Household Artifacts
+  // ---------------------------------------------------------------------------
+
+  async listArtifacts(
+    memberId: string,
+    options?: { spaceId?: SpaceId; kind?: ArtifactKind }
+  ): Promise<Artifact[]> {
+    const params = new URLSearchParams();
+    if (options?.spaceId) params.set('spaceId', options.spaceId);
+    if (options?.kind) params.set('kind', options.kind);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const res = await hubFetch<{ artifacts: Artifact[] }>(
+      this.hubUrl,
+      `/api/artifacts${qs}`,
+      { memberId }
+    );
+    return res.artifacts;
+  }
+
+  async getArtifact(memberId: string, artifactId: string): Promise<Artifact> {
+    const res = await hubFetch<{ artifact: Artifact }>(
+      this.hubUrl,
+      `/api/artifacts/${artifactId}`,
+      { memberId }
+    );
+    return res.artifact;
+  }
+
+  async createArtifact(
+    memberId: string,
+    input: {
+      spaceId: SpaceId;
+      kind: ArtifactKind;
+      title: string;
+      ownerBotId?: string;
+      content?: ArtifactContent;
+      markdown?: string;
+    }
+  ): Promise<{ artifact: Artifact; auditId: string }> {
+    return hubFetch<{ artifact: Artifact; auditId: string }>(this.hubUrl, '/api/artifacts', {
+      method: 'POST',
+      memberId,
+      spaceId: input.spaceId,
+      body: input,
+    });
+  }
+
+  async updateArtifact(
+    memberId: string,
+    artifactId: string,
+    patch: { title?: string; content?: ArtifactContent; markdown?: string }
+  ): Promise<{ artifact: Artifact; auditId: string }> {
+    return hubFetch<{ artifact: Artifact; auditId: string }>(
+      this.hubUrl,
+      `/api/artifacts/${artifactId}`,
+      {
+        method: 'PATCH',
+        memberId,
+        body: patch,
+      }
+    );
+  }
+
+  async addArtifactItems(
+    memberId: string,
+    artifactId: string,
+    items: ArtifactItemInput[]
+  ): Promise<{
+    artifact: Artifact;
+    addedItems: ChecklistItem[];
+    dedupedItems: string[];
+    auditId: string | null;
+  }> {
+    return hubFetch(this.hubUrl, `/api/artifacts/${artifactId}/items`, {
+      method: 'POST',
+      memberId,
+      body: { items },
+    });
+  }
+
+  async updateArtifactItem(
+    memberId: string,
+    artifactId: string,
+    itemId: string,
+    patch: {
+      checked?: boolean;
+      text?: string;
+      quantity?: string | null;
+      category?: string | null;
+    }
+  ): Promise<{ artifact: Artifact; item: ChecklistItem; auditId: string }> {
+    return hubFetch(this.hubUrl, `/api/artifacts/${artifactId}/items/${itemId}`, {
+      method: 'PATCH',
+      memberId,
+      body: patch,
+    });
+  }
+
+  async deleteArtifactItem(
+    memberId: string,
+    artifactId: string,
+    itemId: string
+  ): Promise<{ artifact: Artifact; deletedItemId: string; auditId: string }> {
+    return hubFetch(this.hubUrl, `/api/artifacts/${artifactId}/items/${itemId}`, {
+      method: 'DELETE',
+      memberId,
+    });
+  }
+
+  async clearCheckedArtifactItems(
+    memberId: string,
+    artifactId: string
+  ): Promise<{ artifact: Artifact; removedCount: number; auditId: string | null }> {
+    return hubFetch(this.hubUrl, `/api/artifacts/${artifactId}/clear-checked`, {
+      method: 'POST',
+      memberId,
+    });
+  }
+
+  async deleteArtifact(
+    memberId: string,
+    artifactId: string
+  ): Promise<{ deleted: boolean; artifactId: string }> {
+    return hubFetch(this.hubUrl, `/api/artifacts/${artifactId}`, {
+      method: 'DELETE',
       memberId,
     });
   }

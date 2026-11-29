@@ -4,6 +4,11 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
+  ArtifactAddItemsInputSchema,
+  ArtifactCreateInputSchema,
+  ArtifactKindSchema,
+  ArtifactUpdateInputSchema,
+  ArtifactUpdateItemInputSchema,
   ChildLimitsUpdateInputSchema,
   ConfigurableProviderNameSchema,
   ConnectorConfigInputSchema,
@@ -938,6 +943,17 @@ export class HubServer implements BotRunnerEventSink {
                 auditId: result.auditId,
               },
             });
+          } else if (result.resourceType === 'artifact') {
+            this.broadcast({
+              type: 'artifact.updated',
+              spaceId: result.spaceId,
+              payload: {
+                action: 'undone',
+                artifactId: result.deletedResourceId,
+                artifact: result.artifact,
+                auditId: result.auditId,
+              },
+            });
           } else {
             this.broadcast({
               type: 'item.updated',
@@ -952,6 +968,227 @@ export class HubServer implements BotRunnerEventSink {
         }
 
         return this.sendJson(res, 200, { undone: true, ...result });
+      }
+
+      // -----------------------------------------------------------------------
+      // Space-Scoped Household Artifacts REST API
+      // -----------------------------------------------------------------------
+
+      // GET /api/artifacts (?spaceId=&kind=)
+      if (method === 'GET' && pathname === '/api/artifacts') {
+        const auth = this.authenticateRequest(req, url);
+        const rawSpace = url.searchParams.get('spaceId');
+        const rawKind = url.searchParams.get('kind');
+        const spaceId = rawSpace ? SpaceIdSchema.parse(rawSpace) : undefined;
+        const kind = rawKind ? ArtifactKindSchema.parse(rawKind) : undefined;
+        const artifacts = this.repository.listArtifactsForMember(auth.member, {
+          spaceId,
+          kind,
+        });
+        return this.sendJson(res, 200, { artifacts });
+      }
+
+      // POST /api/artifacts
+      if (method === 'POST' && pathname === '/api/artifacts') {
+        const auth = this.authenticateRequest(req, url);
+        const body = await this.readJsonBody(req);
+        const parsed = ArtifactCreateInputSchema.parse({
+          ...body,
+          spaceId:
+            body.spaceId ??
+            (req.headers['x-space-id'] as string | undefined) ??
+            url.searchParams.get('spaceId'),
+        });
+        const { artifact, auditEntry } = this.repository.createArtifactForMember(
+          auth.member,
+          parsed
+        );
+        this.broadcast({
+          type: 'artifact.updated',
+          spaceId: artifact.spaceId,
+          payload: { action: 'created', artifact, auditId: auditEntry.id },
+        });
+        return this.sendJson(res, 201, { artifact, auditId: auditEntry.id });
+      }
+
+      // PATCH / DELETE /api/artifacts/:id/items/:itemId
+      const artifactItemMatch = /^\/api\/artifacts\/([a-z0-9_-]+)\/items\/([a-z0-9_-]+)$/.exec(
+        pathname
+      );
+      if (artifactItemMatch && method === 'PATCH') {
+        const auth = this.authenticateRequest(req, url);
+        const body = await this.readJsonBody(req);
+        const patch = ArtifactUpdateItemInputSchema.parse(body);
+        const result = this.repository.updateArtifactItemForMember(
+          auth.member,
+          artifactItemMatch[1]!,
+          artifactItemMatch[2]!,
+          patch
+        );
+        this.broadcast({
+          type: 'artifact.updated',
+          spaceId: result.artifact.spaceId,
+          payload: {
+            action: 'item_updated',
+            artifact: result.artifact,
+            item: result.item,
+            auditId: result.auditEntry.id,
+          },
+        });
+        return this.sendJson(res, 200, {
+          artifact: result.artifact,
+          item: result.item,
+          auditId: result.auditEntry.id,
+        });
+      }
+      if (artifactItemMatch && method === 'DELETE') {
+        const auth = this.authenticateRequest(req, url);
+        const result = this.repository.deleteArtifactItemForMember(
+          auth.member,
+          artifactItemMatch[1]!,
+          artifactItemMatch[2]!
+        );
+        this.broadcast({
+          type: 'artifact.updated',
+          spaceId: result.artifact.spaceId,
+          payload: {
+            action: 'item_deleted',
+            artifact: result.artifact,
+            deletedItemId: result.deletedItemId,
+            auditId: result.auditEntry.id,
+          },
+        });
+        return this.sendJson(res, 200, {
+          artifact: result.artifact,
+          deletedItemId: result.deletedItemId,
+          auditId: result.auditEntry.id,
+        });
+      }
+
+      // POST /api/artifacts/:id/items
+      const artifactItemsMatch = /^\/api\/artifacts\/([a-z0-9_-]+)\/items$/.exec(pathname);
+      if (method === 'POST' && artifactItemsMatch) {
+        const auth = this.authenticateRequest(req, url);
+        const body = await this.readJsonBody(req);
+        const normalizedPayload = Array.isArray(body.items)
+          ? { items: body.items }
+          : typeof body.text === 'string' && body.text.trim()
+            ? {
+                items: [
+                  {
+                    text: body.text.trim(),
+                    ...(typeof body.category === 'string' && body.category.trim()
+                      ? { category: body.category.trim() }
+                      : {}),
+                    ...(typeof body.quantity === 'string' && body.quantity.trim()
+                      ? { quantity: body.quantity.trim() }
+                      : {}),
+                  },
+                ],
+              }
+            : body;
+        const parsed = ArtifactAddItemsInputSchema.parse(normalizedPayload);
+        const result = this.repository.addArtifactItemsForMember(
+          auth.member,
+          artifactItemsMatch[1]!,
+          parsed.items
+        );
+        if (result.addedItems.length > 0) {
+          this.broadcast({
+            type: 'artifact.updated',
+            spaceId: result.artifact.spaceId,
+            payload: {
+              action: 'items_added',
+              artifact: result.artifact,
+              addedItems: result.addedItems.map((i) => i.text),
+              dedupedItems: result.dedupedItems,
+              auditId: result.auditEntry?.id ?? null,
+            },
+          });
+        }
+        return this.sendJson(res, 201, {
+          artifact: result.artifact,
+          addedItems: result.addedItems,
+          dedupedItems: result.dedupedItems,
+          auditId: result.auditEntry?.id ?? null,
+        });
+      }
+
+      // POST /api/artifacts/:id/clear-checked
+      const artifactClearMatch = /^\/api\/artifacts\/([a-z0-9_-]+)\/clear-checked$/.exec(
+        pathname
+      );
+      if (method === 'POST' && artifactClearMatch) {
+        const auth = this.authenticateRequest(req, url);
+        const result = this.repository.clearCheckedArtifactItemsForMember(
+          auth.member,
+          artifactClearMatch[1]!
+        );
+        if (result.removedCount > 0) {
+          this.broadcast({
+            type: 'artifact.updated',
+            spaceId: result.artifact.spaceId,
+            payload: {
+              action: 'checked_cleared',
+              artifact: result.artifact,
+              removedCount: result.removedCount,
+              auditId: result.auditEntry?.id ?? null,
+            },
+          });
+        }
+        return this.sendJson(res, 200, {
+          artifact: result.artifact,
+          removedCount: result.removedCount,
+          auditId: result.auditEntry?.id ?? null,
+        });
+      }
+
+      // GET / PATCH / DELETE /api/artifacts/:id
+      const artifactMatch = /^\/api\/artifacts\/([a-z0-9_-]+)$/.exec(pathname);
+      if (artifactMatch && method === 'GET') {
+        const auth = this.authenticateRequest(req, url);
+        const artifact = this.repository.getArtifactForMember(auth.member, artifactMatch[1]!);
+        return this.sendJson(res, 200, { artifact });
+      }
+      if (artifactMatch && method === 'PATCH') {
+        const auth = this.authenticateRequest(req, url);
+        const body = await this.readJsonBody(req);
+        const patch = ArtifactUpdateInputSchema.parse(body);
+        const result = this.repository.updateArtifactForMember(
+          auth.member,
+          artifactMatch[1]!,
+          patch
+        );
+        this.broadcast({
+          type: 'artifact.updated',
+          spaceId: result.artifact.spaceId,
+          payload: {
+            action: 'updated',
+            artifact: result.artifact,
+            auditId: result.auditEntry.id,
+          },
+        });
+        return this.sendJson(res, 200, {
+          artifact: result.artifact,
+          auditId: result.auditEntry.id,
+        });
+      }
+      if (artifactMatch && method === 'DELETE') {
+        const auth = this.authenticateRequest(req, url);
+        const result = this.repository.deleteArtifactForMember(
+          auth.member,
+          artifactMatch[1]!
+        );
+        this.broadcast({
+          type: 'artifact.updated',
+          spaceId: result.artifact.spaceId,
+          payload: {
+            action: 'deleted',
+            artifactId: result.artifact.id,
+            artifact: result.artifact,
+          },
+        });
+        return this.sendJson(res, 200, { deleted: true, artifactId: result.artifact.id });
       }
 
       // GET /api/audit (Parents-only)

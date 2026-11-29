@@ -363,6 +363,28 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_chores_space_member ON chores(space_id, assigned_member_id);
     `,
   },
+  {
+    version: 5,
+    name: 'phase5_household_artifacts',
+    sql: `
+      CREATE TABLE IF NOT EXISTS artifacts (
+        id TEXT PRIMARY KEY,
+        space_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        owner_bot_id TEXT NOT NULL,
+        content_json TEXT NOT NULL DEFAULT '{}',
+        version INTEGER NOT NULL DEFAULT 1,
+        updated_by_member_id TEXT NOT NULL,
+        updated_by_bot_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (space_id) REFERENCES spaces(id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_artifacts_space_kind ON artifacts(space_id, kind);
+      CREATE INDEX IF NOT EXISTS idx_artifacts_updated ON artifacts(updated_at DESC);
+    `,
+  },
 ];
 
 /**

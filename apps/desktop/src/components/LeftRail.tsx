@@ -10,6 +10,7 @@ import {
   Plug,
   Settings,
   Shield,
+  ShoppingCart,
   Zap,
 } from 'lucide-react';
 import type { Role, Space, SpaceId } from '@family-os/shared';
@@ -18,6 +19,7 @@ import type { BotRosterEntry } from '../api/hubClient';
 export type NavSection =
   | 'bot'
   | 'items'
+  | 'artifacts'
   | 'automations'
   | 'vault'
   | 'connectors'
@@ -33,6 +35,7 @@ interface LeftRailProps {
   activeBotId: string;
   activeSection: NavSection;
   needsYouCount: number;
+  uncheckedGroceryCount?: number;
   openSuggestionsCount?: number;
   onSelectSpace: (spaceId: SpaceId) => void;
   onSelectBot: (botId: string) => void;
@@ -47,6 +50,7 @@ export const LeftRail: React.FC<LeftRailProps> = ({
   activeBotId,
   activeSection,
   needsYouCount,
+  uncheckedGroceryCount = 0,
   openSuggestionsCount = 0,
   onSelectSpace,
   onSelectBot,
@@ -117,6 +121,29 @@ export const LeftRail: React.FC<LeftRailProps> = ({
               {needsYouCount > 0 && (
                 <span className="rounded-full bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300 ring-1 ring-amber-500/40">
                   {needsYouCount} Needs You
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onSelectSection('artifacts')}
+              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+                activeSection === 'artifacts'
+                  ? 'bg-slate-800 text-white ring-1 ring-slate-700'
+                  : 'text-slate-300 hover:bg-slate-800/60'
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <ShoppingCart className="h-3.5 w-3.5 text-emerald-400" />
+                <span>Artifacts</span>
+              </span>
+              {uncheckedGroceryCount > 0 && (
+                <span
+                  aria-label={`${uncheckedGroceryCount} grocery items`}
+                  className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 ring-1 ring-emerald-500/40"
+                >
+                  {uncheckedGroceryCount}
                 </span>
               )}
             </button>

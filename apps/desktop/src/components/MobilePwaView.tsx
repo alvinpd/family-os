@@ -18,10 +18,13 @@ import {
   Search,
   Send,
   ShieldCheck,
+  ShoppingCart,
   Wifi,
   X,
 } from 'lucide-react';
 import type {
+  Artifact,
+  ArtifactUpdateSummary,
   BotWorkspace,
   ChatMessage,
   FamilyMember,
@@ -34,8 +37,9 @@ import type {
   VaultDocument,
 } from '@family-os/shared';
 import { hubClient, type BotRosterEntry } from '../api/hubClient';
+import { ArtifactsPanel } from './ArtifactsPanel';
 
-export type MobileTab = 'inbox' | 'chat' | 'spaces' | 'vault';
+export type MobileTab = 'inbox' | 'artifacts' | 'chat' | 'spaces' | 'vault';
 
 interface MobilePwaViewProps {
   member: FamilyMember & { effectivePermittedSpaces: SpaceId[] };
@@ -47,13 +51,19 @@ interface MobilePwaViewProps {
   activeBotId: string;
   workspace: BotWorkspace | null;
   items: HouseholdItem[];
+  artifacts: Artifact[];
+  selectedArtifactId: string | null;
+  uncheckedGroceryCount: number;
   messages: ChatMessage[];
   memories: MemoryEntry[];
   undoableActions: UndoableActionRef[];
+  messageArtifactUpdates?: Record<string, ArtifactUpdateSummary[]>;
   aclNotice: string | null;
   canSwitchToDesktop: boolean;
   onSelectSpace: (spaceId: SpaceId) => void;
   onSelectBot: (botId: string) => void;
+  onSelectArtifact: (artifactId: string | null) => void;
+  onRefreshArtifacts: () => Promise<void>;
   onSendMessage: (content: string) => Promise<void>;
   onAddMemory: (title: string, content: string) => Promise<void>;
   onApproveAsk: (itemId: string, optionId: string, verifiedWithPin: boolean) => Promise<void>;
@@ -72,13 +82,19 @@ export const MobilePwaView: React.FC<MobilePwaViewProps> = ({
   activeBotId,
   workspace,
   items,
+  artifacts,
+  selectedArtifactId,
+  uncheckedGroceryCount,
   messages,
   memories,
   undoableActions,
+  messageArtifactUpdates,
   aclNotice,
   canSwitchToDesktop,
   onSelectSpace,
   onSelectBot,
+  onSelectArtifact,
+  onRefreshArtifacts,
   onSendMessage,
   onAddMemory,
   onApproveAsk,
@@ -342,7 +358,22 @@ export const MobilePwaView: React.FC<MobilePwaViewProps> = ({
           </div>
         )}
 
-        {/* TAB 2: BOTS CHAT */}
+        {/* TAB 2: HOUSEHOLD ARTIFACTS */}
+        {tab === 'artifacts' && (
+          <ArtifactsPanel
+            member={member}
+            permittedSpaces={permittedSpaces}
+            activeSpaceId={activeSpaceId}
+            artifacts={artifacts}
+            selectedArtifactId={selectedArtifactId}
+            onSelectArtifact={onSelectArtifact}
+            onArtifactsChanged={onRefreshArtifacts}
+            onUndoAction={onUndoAction}
+            compact={true}
+          />
+        )}
+
+        {/* TAB 3: BOTS CHAT */}
         {tab === 'chat' && (
           <div className="flex flex-1 flex-col overflow-hidden">
             {/* Bot Picker Strip */}
@@ -391,6 +422,34 @@ export const MobilePwaView: React.FC<MobilePwaViewProps> = ({
                       </div>
                       <p className="whitespace-pre-wrap">{msg.content}</p>
                     </div>
+                    {!isUser && messageArtifactUpdates?.[msg.id]?.length ? (
+                      <div className="mt-1 flex flex-wrap gap-1.5">
+                        {messageArtifactUpdates[msg.id]!.map((upd) => {
+                          const changeSummary =
+                            upd.addedItems.length > 0
+                              ? upd.addedItems.map((it) => `+${it}`).join(', ')
+                              : upd.toggledItems?.length
+                                ? `toggled ${upd.toggledItems.join(', ')}`
+                                : 'updated';
+                          return (
+                            <button
+                              key={`${msg.id}_${upd.artifactId}`}
+                              type="button"
+                              onClick={() => {
+                                onSelectArtifact(upd.artifactId);
+                                setTab('artifacts');
+                              }}
+                              className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[10px] font-medium text-emerald-200"
+                            >
+                              <ShoppingCart className="h-3 w-3 text-emerald-400" />
+                              <span>
+                                {upd.title} ({changeSummary}) · Open
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : null}
                   </div>
                 );
               })}
@@ -603,7 +662,7 @@ export const MobilePwaView: React.FC<MobilePwaViewProps> = ({
       </main>
 
       {/* Bottom Tab Navigation */}
-      <nav className="grid shrink-0 grid-cols-4 border-t border-slate-800 bg-slate-900/95 pb-safe">
+      <nav className="grid shrink-0 grid-cols-5 border-t border-slate-800 bg-slate-900/95 pb-safe">
         <button
           type="button"
           onClick={() => setTab('inbox')}
@@ -620,6 +679,24 @@ export const MobilePwaView: React.FC<MobilePwaViewProps> = ({
             )}
           </span>
           <span>Inbox</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setTab('artifacts')}
+          className={`flex flex-col items-center gap-1 py-2.5 text-[11px] font-medium ${
+            tab === 'artifacts' ? 'text-indigo-400' : 'text-slate-400'
+          }`}
+        >
+          <span className="relative">
+            <ShoppingCart className="h-4 w-4" />
+            {uncheckedGroceryCount > 0 && (
+              <span className="absolute -right-2.5 -top-1.5 rounded-full bg-emerald-500 px-1 text-[9px] font-bold text-slate-950">
+                {uncheckedGroceryCount}
+              </span>
+            )}
+          </span>
+          <span>Artifacts</span>
         </button>
 
         <button

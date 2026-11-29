@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type {
   AccessContext,
+  ArtifactContent,
   Chore,
   FamilyMember,
   KioskDashboard,
@@ -101,13 +102,6 @@ export class KioskManager {
           title: 'Tonight Dinner Plan: Sheet-Pan Lemon Herb Chicken & Veggies',
           content: 'Ready at 6:15 PM · Nut-free, served with roasted broccoli and rice.',
           tags: ['dinner', 'meals'],
-        });
-      }
-      if (!sharedMemories.some((m) => m.tags.includes('groceries'))) {
-        this.repository.addMemoryEntry(ctx, {
-          title: 'Shared Grocery List',
-          content: '- Oat milk\n- Honeycrisp apples\n- Broccoli florets\n- Sourdough bread',
-          tags: ['groceries'],
         });
       }
     }
@@ -397,20 +391,40 @@ export class KioskManager {
           updatedAt: null,
         };
 
-    // 6. Grocery list (from family:shared memory tagged groceries)
+    // 6. Grocery list (single source of truth: live Shared Grocery List artifact in family:shared)
     const groceryList: Array<{ id: string; text: string }> = [];
-    const groceryMemory = sharedMemories.find((m) => {
-      const tags = JSON.parse(m.tags_json) as string[];
-      return tags.includes('groceries') || /grocery/i.test(m.title);
-    });
-    if (groceryMemory) {
-      const lines = groceryMemory.content
-        .split(/\r?\n/)
-        .map((l) => l.replace(/^[-*•]\s*/, '').trim())
-        .filter(Boolean);
-      lines.forEach((line, idx) => {
-        groceryList.push({ id: `${groceryMemory.id}_${idx}`, text: line });
+    const groceryArtifact = this.db.get<{
+      id: string;
+      title: string;
+      content_json: string;
+      updated_at: string;
+    }>(
+      "SELECT id, title, content_json, updated_at FROM artifacts WHERE space_id = 'family:shared' AND kind = 'grocery_list' ORDER BY updated_at DESC LIMIT 1"
+    );
+    if (groceryArtifact) {
+      const content = JSON.parse(groceryArtifact.content_json) as ArtifactContent;
+      for (const item of content.items ?? []) {
+        if (!item.checked) {
+          groceryList.push({
+            id: item.id,
+            text: item.quantity ? `${item.text} (${item.quantity})` : item.text,
+          });
+        }
+      }
+    } else {
+      const groceryMemory = sharedMemories.find((m) => {
+        const tags = JSON.parse(m.tags_json) as string[];
+        return tags.includes('groceries') || /grocery/i.test(m.title);
       });
+      if (groceryMemory) {
+        const lines = groceryMemory.content
+          .split(/\r?\n/)
+          .map((l) => l.replace(/^[-*•]\s*/, '').trim())
+          .filter(Boolean);
+        lines.forEach((line, idx) => {
+          groceryList.push({ id: `${groceryMemory.id}_${idx}`, text: line });
+        });
+      }
     }
 
     // 7. Child/teen avatar cards with chore progress counts

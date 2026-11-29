@@ -1,6 +1,7 @@
 export * from './db/sqlite.js';
 export * from './repository/policy-repository.js';
 export * from './bots/workspace-loader.js';
+export * from './bots/grocery-intent.js';
 export * from './bots/bot-runner.js';
 export * from './llm/llm-router.js';
 export * from './secrets/secret-store.js';

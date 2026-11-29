@@ -10,10 +10,15 @@ import {
   resolveMemberPermittedSpaces,
   type AccessContext,
   type ActionRiskTier,
+  type Artifact,
+  type ArtifactContent,
+  type ArtifactItemInput,
+  type ArtifactKind,
   type AuditLogEntry,
   type BotManifest,
   type BotUsageSummary,
   type ChatMessage,
+  type ChecklistItem,
   type FamilyMember,
   type HouseholdItem,
   type InterBotEnvelope,
@@ -78,6 +83,22 @@ export interface CreateMessageInput {
   senderId: string;
   content: string;
   createdAt?: string;
+}
+
+export interface CreateArtifactInput {
+  kind: ArtifactKind;
+  title: string;
+  ownerBotId?: string;
+  content?: ArtifactContent;
+  markdown?: string;
+  updatedByBotId?: string | null;
+}
+
+export interface ArtifactItemPatch {
+  checked?: boolean;
+  text?: string;
+  quantity?: string | null;
+  category?: string | null;
 }
 
 interface MemberRow {
@@ -171,6 +192,20 @@ interface JobRow {
   run_at: string;
   payload_json: string;
   last_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ArtifactRow {
+  id: string;
+  space_id: SpaceId;
+  kind: ArtifactKind;
+  title: string;
+  owner_bot_id: string;
+  content_json: string;
+  version: number;
+  updated_by_member_id: string;
+  updated_by_bot_id: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -706,6 +741,718 @@ export class PolicyRepository {
   }
 
   // ---------------------------------------------------------------------------
+  // Space-Scoped Household Artifacts (Grocery List, Meal Plan, Checklists, Notes)
+  // ---------------------------------------------------------------------------
+
+  listArtifacts(ctx: AccessContext, filter?: { kind?: ArtifactKind }): Artifact[] {
+    const effective = this.requireEffectiveSpaces(ctx, 'artifacts:list');
+    const { placeholders, params } = this.buildInClause(effective);
+
+    let sql = `SELECT * FROM artifacts WHERE space_id IN (${placeholders})`;
+    const queryParams: SQLInputValue[] = [...params];
+
+    if (filter?.kind) {
+      sql += ' AND kind = ?';
+      queryParams.push(filter.kind);
+    }
+    sql += ' ORDER BY updated_at DESC';
+
+    return this.db.all<ArtifactRow>(sql, queryParams).map((r) => this.mapArtifactRow(r));
+  }
+
+  getArtifact(ctx: AccessContext, artifactId: string): Artifact | null {
+    const effective = this.requireEffectiveSpaces(ctx, 'artifacts:get');
+    const { placeholders, params } = this.buildInClause(effective);
+
+    const row = this.db.get<ArtifactRow>(
+      `SELECT * FROM artifacts WHERE id = ? AND space_id IN (${placeholders})`,
+      [artifactId, ...params]
+    );
+    return row ? this.mapArtifactRow(row) : null;
+  }
+
+  findArtifactByKind(ctx: AccessContext, kind: ArtifactKind): Artifact | null {
+    const effective = this.requireEffectiveSpaces(ctx, 'artifacts:find');
+    const { placeholders, params } = this.buildInClause(effective);
+
+    const row = this.db.get<ArtifactRow>(
+      `SELECT * FROM artifacts WHERE kind = ? AND space_id IN (${placeholders}) ORDER BY updated_at DESC LIMIT 1`,
+      [kind, ...params]
+    );
+    return row ? this.mapArtifactRow(row) : null;
+  }
+
+  createArtifact(ctx: AccessContext, input: CreateArtifactInput): Artifact {
+    return this.createArtifactWithAudit(ctx, input).artifact;
+  }
+
+  createArtifactWithAudit(
+    ctx: AccessContext,
+    input: CreateArtifactInput
+  ): { artifact: Artifact; auditEntry: AuditLogEntry } {
+    const effective = this.requireEffectiveSpaces(ctx, 'artifacts:create');
+    const targetSpace = effective[0]!;
+    return this.createArtifactInternal({
+      spaceId: targetSpace,
+      kind: input.kind,
+      title: input.title,
+      ownerBotId: input.ownerBotId ?? ctx.bot.id,
+      content: input.content,
+      markdown: input.markdown,
+      actorMemberId: ctx.member.id,
+      botId: ctx.bot.id,
+      updatedByBotId: input.updatedByBotId === undefined ? ctx.bot.id : input.updatedByBotId,
+    });
+  }
+
+  addArtifactItemsWithAudit(
+    ctx: AccessContext,
+    artifactId: string,
+    rawItems: ArtifactItemInput[],
+    options?: { addedBy?: string; updatedByBotId?: string | null }
+  ): {
+    artifact: Artifact;
+    addedItems: ChecklistItem[];
+    dedupedItems: string[];
+    auditEntry: AuditLogEntry | null;
+  } {
+    this.requireEffectiveSpaces(ctx, 'artifacts:add_items');
+    const artifact = this.getArtifact(ctx, artifactId);
+    if (!artifact) {
+      throw new NotFoundError(`Artifact "${artifactId}" not found in active space "${ctx.activeSpace}".`);
+    }
+
+    return this.addArtifactItemsInternal(artifact, rawItems, {
+      actorMemberId: ctx.member.id,
+      botId: ctx.bot.id,
+      addedBy: options?.addedBy ?? `${ctx.bot.name} · ${ctx.member.displayName}`,
+      updatedByBotId: options?.updatedByBotId === undefined ? ctx.bot.id : options.updatedByBotId,
+    });
+  }
+
+  toggleArtifactItemWithAudit(
+    ctx: AccessContext,
+    artifactId: string,
+    itemIdOrText: string,
+    patch?: ArtifactItemPatch,
+    options?: { updatedByBotId?: string | null }
+  ): { artifact: Artifact; item: ChecklistItem; auditEntry: AuditLogEntry } {
+    this.requireEffectiveSpaces(ctx, 'artifacts:toggle_item');
+    const artifact = this.getArtifact(ctx, artifactId);
+    if (!artifact) {
+      throw new NotFoundError(`Artifact "${artifactId}" not found in active space "${ctx.activeSpace}".`);
+    }
+
+    return this.updateOrToggleArtifactItemInternal(artifact, itemIdOrText, patch, {
+      actorMemberId: ctx.member.id,
+      botId: ctx.bot.id,
+      updatedByBotId: options?.updatedByBotId === undefined ? ctx.bot.id : options.updatedByBotId,
+      allowTextMatch: true,
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Member-Scoped Artifacts REST Helpers (Enforces resolveMemberPermittedSpaces)
+  // ---------------------------------------------------------------------------
+
+  private requireMemberSpaceAccess(
+    member: FamilyMember,
+    spaceId: SpaceId,
+    action: string,
+    write = false
+  ): void {
+    const permitted = resolveMemberPermittedSpaces(member);
+    if (!permitted.includes(spaceId)) {
+      const reason = `Zero-leakage ACL blocked "${action}" for member="${member.id}" (${member.role}) in space="${spaceId}".`;
+      this.recordAudit({
+        actorMemberId: member.id,
+        spaceId,
+        action,
+        outcome: 'denied',
+        riskTier: write ? 1 : 0,
+        reason,
+      });
+      throw new AccessDeniedError(reason, { actorMemberId: member.id, spaceId });
+    }
+    if (write) {
+      if (member.role === 'kiosk') {
+        const reason = `Un-elevated kiosk profile cannot perform write "${action}".`;
+        this.recordAudit({
+          actorMemberId: member.id,
+          spaceId,
+          action,
+          outcome: 'denied',
+          riskTier: 1,
+          reason,
+        });
+        throw new AccessDeniedError(reason, { actorMemberId: member.id, spaceId });
+      }
+      if (spaceId === 'family:parents' && member.role !== 'parent') {
+        const reason = `Only parents may modify family:parents artifacts ("${action}").`;
+        this.recordAudit({
+          actorMemberId: member.id,
+          spaceId,
+          action,
+          outcome: 'denied',
+          riskTier: 2,
+          reason,
+        });
+        throw new AccessDeniedError(reason, { actorMemberId: member.id, spaceId });
+      }
+    }
+  }
+
+  private requireArtifactForMember(
+    member: FamilyMember,
+    artifactId: string,
+    action: string,
+    write = false
+  ): Artifact {
+    const row = this.db.get<ArtifactRow>('SELECT * FROM artifacts WHERE id = ?', [artifactId]);
+    if (!row) {
+      throw new NotFoundError(`Artifact "${artifactId}" not found.`);
+    }
+    this.requireMemberSpaceAccess(member, row.space_id, action, write);
+    return this.mapArtifactRow(row);
+  }
+
+  listArtifactsForMember(
+    member: FamilyMember,
+    filter?: { spaceId?: SpaceId; kind?: ArtifactKind }
+  ): Artifact[] {
+    const permitted = resolveMemberPermittedSpaces(member);
+    if (filter?.spaceId) {
+      this.requireMemberSpaceAccess(member, filter.spaceId, 'artifacts:list', false);
+    }
+    const targetSpaces = filter?.spaceId ? [filter.spaceId] : permitted;
+    if (targetSpaces.length === 0) {
+      return [];
+    }
+
+    const { placeholders, params } = this.buildInClause(targetSpaces);
+    let sql = `SELECT * FROM artifacts WHERE space_id IN (${placeholders})`;
+    const queryParams: SQLInputValue[] = [...params];
+
+    if (filter?.kind) {
+      sql += ' AND kind = ?';
+      queryParams.push(filter.kind);
+    }
+    sql += ' ORDER BY updated_at DESC';
+
+    return this.db.all<ArtifactRow>(sql, queryParams).map((r) => this.mapArtifactRow(r));
+  }
+
+  getArtifactForMember(member: FamilyMember, artifactId: string): Artifact {
+    return this.requireArtifactForMember(member, artifactId, 'artifacts:get', false);
+  }
+
+  createArtifactForMember(
+    member: FamilyMember,
+    input: {
+      spaceId: SpaceId;
+      kind: ArtifactKind;
+      title: string;
+      ownerBotId?: string;
+      content?: ArtifactContent;
+      markdown?: string;
+    }
+  ): { artifact: Artifact; auditEntry: AuditLogEntry } {
+    this.requireMemberSpaceAccess(member, input.spaceId, 'artifacts:create', true);
+    const defaultOwner =
+      input.kind === 'grocery_list' || input.kind === 'meal_plan'
+        ? 'home-chef'
+        : input.spaceId === 'family:parents'
+          ? 'household-cfo'
+          : 'scheduler';
+    return this.createArtifactInternal({
+      spaceId: input.spaceId,
+      kind: input.kind,
+      title: input.title,
+      ownerBotId: input.ownerBotId ?? defaultOwner,
+      content: input.content,
+      markdown: input.markdown,
+      actorMemberId: member.id,
+      botId: null,
+      updatedByBotId: null,
+    });
+  }
+
+  updateArtifactForMember(
+    member: FamilyMember,
+    artifactId: string,
+    patch: { title?: string; content?: ArtifactContent; markdown?: string }
+  ): { artifact: Artifact; auditEntry: AuditLogEntry } {
+    const current = this.requireArtifactForMember(member, artifactId, 'artifacts:update', true);
+    const nextTitle = patch.title !== undefined ? patch.title.trim() || current.title : current.title;
+    const nextContent: ArtifactContent = {
+      ...(current.content ?? {}),
+      ...(patch.content ?? {}),
+      ...(patch.markdown !== undefined ? { markdown: patch.markdown } : {}),
+    };
+    const nextVersion = current.version + 1;
+    const now = new Date().toISOString();
+
+    this.db.run(
+      `UPDATE artifacts
+       SET title = ?, content_json = ?, version = ?, updated_by_member_id = ?, updated_by_bot_id = NULL, updated_at = ?
+       WHERE id = ? AND space_id = ?`,
+      [nextTitle, JSON.stringify(nextContent), nextVersion, member.id, now, current.id, current.spaceId]
+    );
+
+    const auditEntry = this.recordAudit({
+      actorMemberId: member.id,
+      spaceId: current.spaceId,
+      action: 'artifacts:update',
+      outcome: 'allowed',
+      riskTier: 1,
+      reason: `Updated artifact "${nextTitle}" (v${nextVersion}).`,
+      metadata: { artifactId: current.id, version: nextVersion },
+    });
+
+    const row = this.db.get<ArtifactRow>('SELECT * FROM artifacts WHERE id = ?', [current.id])!;
+    return { artifact: this.mapArtifactRow(row), auditEntry };
+  }
+
+  addArtifactItemsForMember(
+    member: FamilyMember,
+    artifactId: string,
+    rawItems: ArtifactItemInput[],
+    options?: { addedBy?: string; updatedByBotId?: string | null }
+  ): {
+    artifact: Artifact;
+    addedItems: ChecklistItem[];
+    dedupedItems: string[];
+    auditEntry: AuditLogEntry | null;
+  } {
+    const current = this.requireArtifactForMember(member, artifactId, 'artifacts:add_items', true);
+    return this.addArtifactItemsInternal(current, rawItems, {
+      actorMemberId: member.id,
+      botId: options?.updatedByBotId ?? null,
+      addedBy: options?.addedBy ?? member.displayName,
+      updatedByBotId: options?.updatedByBotId ?? null,
+    });
+  }
+
+  updateArtifactItemForMember(
+    member: FamilyMember,
+    artifactId: string,
+    itemId: string,
+    patch: ArtifactItemPatch
+  ): { artifact: Artifact; item: ChecklistItem; auditEntry: AuditLogEntry } {
+    const current = this.requireArtifactForMember(member, artifactId, 'artifacts:update_item', true);
+    return this.updateOrToggleArtifactItemInternal(current, itemId, patch, {
+      actorMemberId: member.id,
+      botId: null,
+      updatedByBotId: null,
+      allowTextMatch: false,
+    });
+  }
+
+  deleteArtifactItemForMember(
+    member: FamilyMember,
+    artifactId: string,
+    itemId: string
+  ): { artifact: Artifact; deletedItemId: string; auditEntry: AuditLogEntry } {
+    const current = this.requireArtifactForMember(member, artifactId, 'artifacts:delete_item', true);
+    const items = [...(current.content.items ?? [])];
+    const target = items.find((i) => i.id === itemId);
+    if (!target) {
+      throw new NotFoundError(`Item "${itemId}" not found in artifact "${artifactId}".`);
+    }
+
+    const nextItems = items.filter((i) => i.id !== itemId);
+    const nextContent: ArtifactContent = { ...current.content, items: nextItems };
+    const nextVersion = current.version + 1;
+    const now = new Date().toISOString();
+
+    this.db.run(
+      `UPDATE artifacts
+       SET content_json = ?, version = ?, updated_by_member_id = ?, updated_by_bot_id = NULL, updated_at = ?
+       WHERE id = ? AND space_id = ?`,
+      [JSON.stringify(nextContent), nextVersion, member.id, now, current.id, current.spaceId]
+    );
+
+    const auditEntry = this.recordAudit({
+      actorMemberId: member.id,
+      spaceId: current.spaceId,
+      action: 'artifacts:delete_item',
+      outcome: 'allowed',
+      riskTier: 1,
+      reason: `Removed "${target.text}" from "${current.title}".`,
+      metadata: {
+        artifactId: current.id,
+        itemId: target.id,
+        undo: {
+          kind: 'restore_artifact_item',
+          artifactId: current.id,
+          itemId: target.id,
+          previousItem: target,
+          spaceId: current.spaceId,
+        },
+      },
+    });
+
+    const row = this.db.get<ArtifactRow>('SELECT * FROM artifacts WHERE id = ?', [current.id])!;
+    return { artifact: this.mapArtifactRow(row), deletedItemId: itemId, auditEntry };
+  }
+
+  clearCheckedArtifactItemsForMember(
+    member: FamilyMember,
+    artifactId: string
+  ): { artifact: Artifact; removedCount: number; auditEntry: AuditLogEntry | null } {
+    const current = this.requireArtifactForMember(member, artifactId, 'artifacts:clear_checked', true);
+    const items = [...(current.content.items ?? [])];
+    const removedItems = items.filter((i) => i.checked);
+    if (removedItems.length === 0) {
+      return { artifact: current, removedCount: 0, auditEntry: null };
+    }
+
+    const nextItems = items.filter((i) => !i.checked);
+    const nextContent: ArtifactContent = { ...current.content, items: nextItems };
+    const nextVersion = current.version + 1;
+    const now = new Date().toISOString();
+
+    this.db.run(
+      `UPDATE artifacts
+       SET content_json = ?, version = ?, updated_by_member_id = ?, updated_by_bot_id = NULL, updated_at = ?
+       WHERE id = ? AND space_id = ?`,
+      [JSON.stringify(nextContent), nextVersion, member.id, now, current.id, current.spaceId]
+    );
+
+    const auditEntry = this.recordAudit({
+      actorMemberId: member.id,
+      spaceId: current.spaceId,
+      action: 'artifacts:clear_checked',
+      outcome: 'allowed',
+      riskTier: 1,
+      reason: `Cleared ${removedItems.length} checked item(s) from "${current.title}".`,
+      metadata: {
+        artifactId: current.id,
+        removedCount: removedItems.length,
+        undo: {
+          kind: 'restore_artifact_items',
+          artifactId: current.id,
+          previousItems: removedItems,
+          spaceId: current.spaceId,
+        },
+      },
+    });
+
+    const row = this.db.get<ArtifactRow>('SELECT * FROM artifacts WHERE id = ?', [current.id])!;
+    return { artifact: this.mapArtifactRow(row), removedCount: removedItems.length, auditEntry };
+  }
+
+  deleteArtifactForMember(
+    member: FamilyMember,
+    artifactId: string
+  ): { deleted: true; artifact: Artifact } {
+    const current = this.requireArtifactForMember(member, artifactId, 'artifacts:delete', true);
+    if (current.spaceId === 'family:parents' && member.role !== 'parent') {
+      throw new AccessDeniedError('Only parents may delete family:parents artifacts.', {
+        actorMemberId: member.id,
+        spaceId: current.spaceId,
+      });
+    }
+
+    this.db.run('DELETE FROM artifacts WHERE id = ? AND space_id = ?', [
+      current.id,
+      current.spaceId,
+    ]);
+
+    this.recordAudit({
+      actorMemberId: member.id,
+      spaceId: current.spaceId,
+      action: 'artifacts:delete',
+      outcome: 'allowed',
+      riskTier: 1,
+      reason: `Deleted artifact "${current.title}" (${current.id}) in "${current.spaceId}".`,
+      metadata: { artifactId: current.id, title: current.title, kind: current.kind },
+    });
+
+    return { deleted: true, artifact: current };
+  }
+
+  private createArtifactInternal(params: {
+    spaceId: SpaceId;
+    kind: ArtifactKind;
+    title: string;
+    ownerBotId: string;
+    content?: ArtifactContent;
+    markdown?: string;
+    actorMemberId: string;
+    botId: string | null;
+    updatedByBotId: string | null;
+  }): { artifact: Artifact; auditEntry: AuditLogEntry } {
+    const id = `art_${crypto.randomUUID().slice(0, 8)}`;
+    const now = new Date().toISOString();
+    const title = params.title.trim() || 'Untitled Artifact';
+    const content: ArtifactContent = {
+      ...(params.content ?? {}),
+    };
+    if (params.markdown !== undefined && content.markdown === undefined) {
+      content.markdown = params.markdown;
+    }
+    if ((params.kind === 'grocery_list' || params.kind === 'checklist') && !content.items) {
+      content.items = [];
+    }
+    if (params.kind === 'meal_plan' && !content.days) {
+      content.days = [];
+    }
+    if (params.kind === 'note' && content.markdown === undefined) {
+      content.markdown = '';
+    }
+
+    this.db.run(
+      `INSERT INTO artifacts (
+        id, space_id, kind, title, owner_bot_id, content_json, version,
+        updated_by_member_id, updated_by_bot_id, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
+      [
+        id,
+        params.spaceId,
+        params.kind,
+        title,
+        params.ownerBotId,
+        JSON.stringify(content),
+        params.actorMemberId,
+        params.updatedByBotId,
+        now,
+        now,
+      ]
+    );
+
+    const auditEntry = this.recordAudit({
+      actorMemberId: params.actorMemberId,
+      botId: params.botId,
+      spaceId: params.spaceId,
+      action: 'artifacts:create',
+      outcome: 'allowed',
+      riskTier: 1,
+      reason: `Created ${params.kind} artifact "${title}" in "${params.spaceId}".`,
+      metadata: {
+        artifactId: id,
+        kind: params.kind,
+        undo: {
+          kind: 'delete_artifact',
+          artifactId: id,
+          spaceId: params.spaceId,
+        },
+      },
+    });
+
+    const row = this.db.get<ArtifactRow>('SELECT * FROM artifacts WHERE id = ?', [id])!;
+    return { artifact: this.mapArtifactRow(row), auditEntry };
+  }
+
+  private addArtifactItemsInternal(
+    artifact: Artifact,
+    rawItems: ArtifactItemInput[],
+    meta: {
+      actorMemberId: string;
+      botId: string | null;
+      addedBy: string;
+      updatedByBotId: string | null;
+    }
+  ): {
+    artifact: Artifact;
+    addedItems: ChecklistItem[];
+    dedupedItems: string[];
+    auditEntry: AuditLogEntry | null;
+  } {
+    const existingItems = [...(artifact.content.items ?? [])];
+    const uncheckedKeys = new Set(
+      existingItems
+        .filter((i) => !i.checked)
+        .map((i) => i.text.trim().toLowerCase())
+    );
+
+    const now = new Date().toISOString();
+    const addedItems: ChecklistItem[] = [];
+    const dedupedItems: string[] = [];
+
+    for (const raw of rawItems) {
+      const text = (typeof raw === 'string' ? raw : raw.text).trim();
+      if (!text) continue;
+      const key = text.toLowerCase();
+      if (uncheckedKeys.has(key)) {
+        dedupedItems.push(text);
+        continue;
+      }
+      uncheckedKeys.add(key);
+      const item: ChecklistItem = {
+        id: `itm_${crypto.randomUUID().slice(0, 8)}`,
+        text,
+        ...(typeof raw !== 'string' && raw.category?.trim()
+          ? { category: raw.category.trim() }
+          : {}),
+        ...(typeof raw !== 'string' && raw.quantity?.trim()
+          ? { quantity: raw.quantity.trim() }
+          : {}),
+        checked: false,
+        addedBy: meta.addedBy,
+        addedAt: now,
+      };
+      addedItems.push(item);
+      existingItems.push(item);
+    }
+
+    if (addedItems.length === 0) {
+      return { artifact, addedItems: [], dedupedItems, auditEntry: null };
+    }
+
+    const nextContent: ArtifactContent = {
+      ...artifact.content,
+      items: existingItems,
+    };
+    const nextVersion = artifact.version + 1;
+
+    this.db.run(
+      `UPDATE artifacts
+       SET content_json = ?, version = ?, updated_by_member_id = ?, updated_by_bot_id = ?, updated_at = ?
+       WHERE id = ? AND space_id = ?`,
+      [
+        JSON.stringify(nextContent),
+        nextVersion,
+        meta.actorMemberId,
+        meta.updatedByBotId,
+        now,
+        artifact.id,
+        artifact.spaceId,
+      ]
+    );
+
+    const addedNames = addedItems.map((i) => i.text);
+    const auditEntry = this.recordAudit({
+      actorMemberId: meta.actorMemberId,
+      botId: meta.botId,
+      spaceId: artifact.spaceId,
+      action: 'artifacts:add_items',
+      outcome: 'allowed',
+      riskTier: 1,
+      reason: `Added [${addedNames.join(', ')}] to "${artifact.title}" in "${artifact.spaceId}".`,
+      metadata: {
+        artifactId: artifact.id,
+        addedItems: addedNames,
+        dedupedItems,
+        undo: {
+          kind: 'remove_artifact_items',
+          artifactId: artifact.id,
+          itemIds: addedItems.map((i) => i.id),
+          spaceId: artifact.spaceId,
+        },
+      },
+    });
+
+    const row = this.db.get<ArtifactRow>('SELECT * FROM artifacts WHERE id = ?', [artifact.id])!;
+    return {
+      artifact: this.mapArtifactRow(row),
+      addedItems,
+      dedupedItems,
+      auditEntry,
+    };
+  }
+
+  private updateOrToggleArtifactItemInternal(
+    artifact: Artifact,
+    itemIdOrText: string,
+    patch: ArtifactItemPatch | undefined,
+    meta: {
+      actorMemberId: string;
+      botId: string | null;
+      updatedByBotId: string | null;
+      allowTextMatch: boolean;
+    }
+  ): { artifact: Artifact; item: ChecklistItem; auditEntry: AuditLogEntry } {
+    const items = [...(artifact.content.items ?? [])];
+    const lookup = itemIdOrText.trim().toLowerCase();
+    const index = items.findIndex(
+      (i) =>
+        i.id === itemIdOrText ||
+        (meta.allowTextMatch && i.text.trim().toLowerCase() === lookup)
+    );
+    if (index < 0) {
+      throw new NotFoundError(`Item "${itemIdOrText}" not found in artifact "${artifact.title}".`);
+    }
+
+    const previousItem = { ...items[index]! };
+    const nextChecked =
+      patch?.checked !== undefined
+        ? patch.checked
+        : patch?.text === undefined && patch?.quantity === undefined && patch?.category === undefined
+          ? !previousItem.checked
+          : previousItem.checked;
+
+    const updatedItem: ChecklistItem = {
+      ...previousItem,
+      checked: nextChecked,
+      text: patch?.text !== undefined ? patch.text.trim() || previousItem.text : previousItem.text,
+    };
+    if (patch?.quantity === null) {
+      delete updatedItem.quantity;
+    } else if (patch?.quantity !== undefined) {
+      const q = patch.quantity.trim();
+      if (q) updatedItem.quantity = q;
+      else delete updatedItem.quantity;
+    }
+    if (patch?.category === null) {
+      delete updatedItem.category;
+    } else if (patch?.category !== undefined) {
+      const c = patch.category.trim();
+      if (c) updatedItem.category = c;
+      else delete updatedItem.category;
+    }
+
+    items[index] = updatedItem;
+    const nextContent: ArtifactContent = { ...artifact.content, items };
+    const nextVersion = artifact.version + 1;
+    const now = new Date().toISOString();
+
+    this.db.run(
+      `UPDATE artifacts
+       SET content_json = ?, version = ?, updated_by_member_id = ?, updated_by_bot_id = ?, updated_at = ?
+       WHERE id = ? AND space_id = ?`,
+      [
+        JSON.stringify(nextContent),
+        nextVersion,
+        meta.actorMemberId,
+        meta.updatedByBotId,
+        now,
+        artifact.id,
+        artifact.spaceId,
+      ]
+    );
+
+    const auditEntry = this.recordAudit({
+      actorMemberId: meta.actorMemberId,
+      botId: meta.botId,
+      spaceId: artifact.spaceId,
+      action: 'artifacts:update_item',
+      outcome: 'allowed',
+      riskTier: 1,
+      reason: `Updated item "${updatedItem.text}" (${updatedItem.checked ? 'checked' : 'unchecked'}) in "${artifact.title}".`,
+      metadata: {
+        artifactId: artifact.id,
+        itemId: updatedItem.id,
+        checked: updatedItem.checked,
+        undo: {
+          kind: 'restore_artifact_item',
+          artifactId: artifact.id,
+          itemId: updatedItem.id,
+          previousItem,
+          spaceId: artifact.spaceId,
+        },
+      },
+    });
+
+    const row = this.db.get<ArtifactRow>('SELECT * FROM artifacts WHERE id = ?', [artifact.id])!;
+    return {
+      artifact: this.mapArtifactRow(row),
+      item: updatedItem,
+      auditEntry,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
   // Inter-Bot Handoff Enforcement (`on_behalf_of`)
   // ---------------------------------------------------------------------------
 
@@ -848,8 +1595,9 @@ export class PolicyRepository {
     auditId: string;
     undoneAction: string;
     spaceId: SpaceId | null;
-    resourceType: 'memory' | 'item';
+    resourceType: 'memory' | 'item' | 'artifact';
     deletedResourceId: string;
+    artifact?: Artifact;
     undoneAt: string;
   } {
     const row = this.db.get<AuditRow>('SELECT * FROM audit_log WHERE id = ?', [auditId]);
@@ -893,9 +1641,19 @@ export class PolicyRepository {
 
     const metadata = JSON.parse(row.metadata_json) as {
       undo?: {
-        kind?: 'delete_memory' | 'delete_item';
+        kind?:
+          | 'delete_memory'
+          | 'delete_item'
+          | 'remove_artifact_items'
+          | 'restore_artifact_item'
+          | 'restore_artifact_items'
+          | 'delete_artifact';
         memoryId?: string;
         itemId?: string;
+        artifactId?: string;
+        itemIds?: string[];
+        previousItem?: ChecklistItem;
+        previousItems?: ChecklistItem[];
         spaceId?: SpaceId;
       };
     };
@@ -906,8 +1664,9 @@ export class PolicyRepository {
     }
 
     const targetSpace = undo.spaceId ?? row.space_id;
-    let resourceType: 'memory' | 'item';
+    let resourceType: 'memory' | 'item' | 'artifact';
     let deletedResourceId: string;
+    let updatedArtifact: Artifact | undefined;
 
     if (undo.kind === 'delete_memory' && undo.memoryId) {
       resourceType = 'memory';
@@ -930,6 +1689,109 @@ export class PolicyRepository {
         ]);
       } else {
         this.db.run('DELETE FROM items WHERE id = ?', [undo.itemId]);
+      }
+    } else if (undo.kind === 'delete_artifact' && undo.artifactId) {
+      resourceType = 'artifact';
+      deletedResourceId = undo.artifactId;
+      if (targetSpace) {
+        this.db.run('DELETE FROM artifacts WHERE id = ? AND space_id = ?', [
+          undo.artifactId,
+          targetSpace,
+        ]);
+      } else {
+        this.db.run('DELETE FROM artifacts WHERE id = ?', [undo.artifactId]);
+      }
+    } else if (
+      undo.kind === 'remove_artifact_items' &&
+      undo.artifactId &&
+      Array.isArray(undo.itemIds)
+    ) {
+      resourceType = 'artifact';
+      deletedResourceId = undo.artifactId;
+      const artRow = this.db.get<ArtifactRow>('SELECT * FROM artifacts WHERE id = ?', [
+        undo.artifactId,
+      ]);
+      if (artRow) {
+        const artifact = this.mapArtifactRow(artRow);
+        const removeSet = new Set(undo.itemIds);
+        const nextItems = (artifact.content.items ?? []).filter((it) => !removeSet.has(it.id));
+        const nextContent: ArtifactContent = { ...artifact.content, items: nextItems };
+        const nextVersion = artifact.version + 1;
+        const now = new Date().toISOString();
+        this.db.run(
+          `UPDATE artifacts
+           SET content_json = ?, version = ?, updated_by_member_id = ?, updated_by_bot_id = NULL, updated_at = ?
+           WHERE id = ?`,
+          [JSON.stringify(nextContent), nextVersion, requester.id, now, artifact.id]
+        );
+        updatedArtifact = this.mapArtifactRow(
+          this.db.get<ArtifactRow>('SELECT * FROM artifacts WHERE id = ?', [artifact.id])!
+        );
+      }
+    } else if (
+      undo.kind === 'restore_artifact_item' &&
+      undo.artifactId &&
+      undo.previousItem
+    ) {
+      resourceType = 'artifact';
+      deletedResourceId = undo.artifactId;
+      const artRow = this.db.get<ArtifactRow>('SELECT * FROM artifacts WHERE id = ?', [
+        undo.artifactId,
+      ]);
+      if (artRow) {
+        const artifact = this.mapArtifactRow(artRow);
+        const items = [...(artifact.content.items ?? [])];
+        const idx = items.findIndex((it) => it.id === undo.previousItem!.id);
+        if (idx >= 0) {
+          items[idx] = undo.previousItem;
+        } else {
+          items.push(undo.previousItem);
+        }
+        const nextContent: ArtifactContent = { ...artifact.content, items };
+        const nextVersion = artifact.version + 1;
+        const now = new Date().toISOString();
+        this.db.run(
+          `UPDATE artifacts
+           SET content_json = ?, version = ?, updated_by_member_id = ?, updated_by_bot_id = NULL, updated_at = ?
+           WHERE id = ?`,
+          [JSON.stringify(nextContent), nextVersion, requester.id, now, artifact.id]
+        );
+        updatedArtifact = this.mapArtifactRow(
+          this.db.get<ArtifactRow>('SELECT * FROM artifacts WHERE id = ?', [artifact.id])!
+        );
+      }
+    } else if (
+      undo.kind === 'restore_artifact_items' &&
+      undo.artifactId &&
+      Array.isArray(undo.previousItems)
+    ) {
+      resourceType = 'artifact';
+      deletedResourceId = undo.artifactId;
+      const artRow = this.db.get<ArtifactRow>('SELECT * FROM artifacts WHERE id = ?', [
+        undo.artifactId,
+      ]);
+      if (artRow) {
+        const artifact = this.mapArtifactRow(artRow);
+        const items = [...(artifact.content.items ?? [])];
+        const existingIds = new Set(items.map((it) => it.id));
+        for (const prevItem of undo.previousItems) {
+          if (!existingIds.has(prevItem.id)) {
+            items.push(prevItem);
+            existingIds.add(prevItem.id);
+          }
+        }
+        const nextContent: ArtifactContent = { ...artifact.content, items };
+        const nextVersion = artifact.version + 1;
+        const now = new Date().toISOString();
+        this.db.run(
+          `UPDATE artifacts
+           SET content_json = ?, version = ?, updated_by_member_id = ?, updated_by_bot_id = NULL, updated_at = ?
+           WHERE id = ?`,
+          [JSON.stringify(nextContent), nextVersion, requester.id, now, artifact.id]
+        );
+        updatedArtifact = this.mapArtifactRow(
+          this.db.get<ArtifactRow>('SELECT * FROM artifacts WHERE id = ?', [artifact.id])!
+        );
       }
     } else {
       throw new Error(`Unsupported undo payload kind "${String(undo.kind)}".`);
@@ -962,6 +1824,7 @@ export class PolicyRepository {
       spaceId: targetSpace ?? null,
       resourceType,
       deletedResourceId,
+      ...(updatedArtifact ? { artifact: updatedArtifact } : {}),
       undoneAt,
     };
   }
@@ -1153,6 +2016,22 @@ export class PolicyRepository {
       runAt: row.run_at,
       payload: JSON.parse(row.payload_json) as Record<string, unknown>,
       lastError: row.last_error,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private mapArtifactRow(row: ArtifactRow): Artifact {
+    return {
+      id: row.id,
+      spaceId: row.space_id,
+      kind: row.kind,
+      title: row.title,
+      ownerBotId: row.owner_bot_id,
+      content: JSON.parse(row.content_json) as ArtifactContent,
+      version: Number(row.version),
+      updatedByMemberId: row.updated_by_member_id,
+      updatedByBotId: row.updated_by_bot_id,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };

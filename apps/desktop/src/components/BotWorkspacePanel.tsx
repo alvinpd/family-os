@@ -1,5 +1,14 @@
 import React, { useState } from 'react';
-import { BookOpen, Brain, RotateCcw, Send, Shield, Sparkles } from 'lucide-react';
+import {
+  BookOpen,
+  Brain,
+  PanelRightClose,
+  PanelRightOpen,
+  RotateCcw,
+  Send,
+  Shield,
+  Sparkles,
+} from 'lucide-react';
 import type {
   BotWorkspace,
   ChatMessage,
@@ -8,6 +17,10 @@ import type {
   SpaceId,
   UndoableActionRef,
 } from '@family-os/shared';
+import {
+  readInspectorSidebarOpen,
+  writeInspectorSidebarOpen,
+} from '../utils/inspectorSidebarPreference';
 
 interface BotWorkspacePanelProps {
   member: FamilyMember;
@@ -24,6 +37,8 @@ interface BotWorkspacePanelProps {
 
 type InspectorTab = 'soul' | 'memory_md' | 'sqlite_memory';
 
+export const INSPECTOR_SIDEBAR_ID = 'bot-inspector-sidebar';
+
 export const BotWorkspacePanel: React.FC<BotWorkspacePanelProps> = ({
   member,
   activeSpaceId,
@@ -39,8 +54,17 @@ export const BotWorkspacePanel: React.FC<BotWorkspacePanelProps> = ({
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('soul');
+  const [inspectorOpen, setInspectorOpen] = useState<boolean>(() =>
+    readInspectorSidebarOpen()
+  );
   const [newMemTitle, setNewMemTitle] = useState('');
   const [newMemContent, setNewMemContent] = useState('');
+
+  const handleToggleInspector = () => {
+    const next = !inspectorOpen;
+    setInspectorOpen(next);
+    writeInspectorSidebarOpen(next);
+  };
 
   if (!workspace) {
     return (
@@ -74,40 +98,84 @@ export const BotWorkspacePanel: React.FC<BotWorkspacePanelProps> = ({
   };
 
   return (
-    <div className="flex flex-1 overflow-hidden">
+    <div className="flex min-w-0 flex-1 overflow-hidden">
       {/* Main Chat Pane */}
-      <div className="flex flex-1 flex-col overflow-hidden">
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* Bot Header */}
-        <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900/40 px-5 py-3">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-800 text-xl">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 bg-slate-900/40 px-5 py-3">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-800 text-xl">
               {manifest.emoji}
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <h1 className="text-sm font-semibold text-white">{manifest.name}</h1>
-                <span className="rounded-md bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                <h1 className="truncate text-sm font-semibold text-white">{manifest.name}</h1>
+                <span className="shrink-0 rounded-md bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
                   {manifest.model_route.primary}
                 </span>
               </div>
-              <p className="text-xs text-slate-400">{manifest.description}</p>
+              <p className="truncate text-xs text-slate-400">{manifest.description}</p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
-            {manifest.max_clearance.map((space) => (
-              <span
-                key={space}
-                className="rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-[10px] text-slate-300"
-              >
-                {space}
-              </span>
-            ))}
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+            {manifest.max_clearance.length > 0 && (
+              <>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {manifest.max_clearance.map((space) => (
+                    <span
+                      key={space}
+                      className="rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 font-mono text-[10px] text-slate-300"
+                    >
+                      {space}
+                    </span>
+                  ))}
+                </div>
+                <div
+                  className="hidden h-4 w-px bg-slate-800 sm:block"
+                  aria-hidden="true"
+                />
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={handleToggleInspector}
+              aria-expanded={inspectorOpen}
+              aria-controls={INSPECTOR_SIDEBAR_ID}
+              aria-label={
+                inspectorOpen
+                  ? 'Hide panel: Soul, Memory, and Space DB'
+                  : 'Show panel: Soul, Memory, and Space DB'
+              }
+              title={
+                inspectorOpen
+                  ? 'Hide Soul / Memory / Space panel'
+                  : 'Show Soul / Memory / Space panel'
+              }
+              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[11px] font-medium transition focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60 ${
+                inspectorOpen
+                  ? 'border-slate-700/80 bg-slate-900 text-slate-300 hover:border-slate-600 hover:bg-slate-800 hover:text-white'
+                  : 'border-indigo-500/40 bg-indigo-500/10 text-indigo-200 hover:border-indigo-400/60 hover:bg-indigo-500/20 hover:text-white'
+              }`}
+            >
+              {inspectorOpen ? (
+                <>
+                  <PanelRightClose className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                  <span>Hide panel</span>
+                </>
+              ) : (
+                <>
+                  <PanelRightOpen className="h-3.5 w-3.5 text-indigo-400" aria-hidden="true" />
+                  <span>Show panel</span>
+                </>
+              )}
+            </button>
           </div>
         </div>
 
         {/* Messages */}
-        <div className="flex-1 space-y-3 overflow-y-auto p-5">
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-5">
           {aclNotice && (
             <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
               {aclNotice}
@@ -195,47 +263,58 @@ export const BotWorkspacePanel: React.FC<BotWorkspacePanelProps> = ({
       </div>
 
       {/* Right Inspector: SOUL.md, MEMORY.md, Space-Scoped SQLite Memories */}
-      <aside className="flex w-96 shrink-0 flex-col border-l border-slate-800 bg-slate-900/30">
-        <div className="flex border-b border-slate-800 p-2">
-          <button
-            type="button"
-            onClick={() => setInspectorTab('soul')}
-            className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition ${
-              inspectorTab === 'soul'
-                ? 'bg-slate-800 text-white'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            <span>SOUL.md</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setInspectorTab('memory_md')}
-            className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition ${
-              inspectorTab === 'memory_md'
-                ? 'bg-slate-800 text-white'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <BookOpen className="h-3.5 w-3.5" />
-            <span>MEMORY.md</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setInspectorTab('sqlite_memory')}
-            className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition ${
-              inspectorTab === 'sqlite_memory'
-                ? 'bg-slate-800 text-white'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Brain className="h-3.5 w-3.5" />
-            <span>Space DB ({memories.length})</span>
-          </button>
-        </div>
+      <aside
+        id={INSPECTOR_SIDEBAR_ID}
+        aria-label="Bot inspector: Soul, Memory, and Space DB"
+        aria-hidden={!inspectorOpen}
+        inert={!inspectorOpen}
+        className={`flex shrink-0 flex-col overflow-hidden bg-slate-900/30 transition-[width,opacity,border-color] duration-200 ease-in-out motion-reduce:transition-none ${
+          inspectorOpen
+            ? 'w-80 border-l border-slate-800 opacity-100 xl:w-96'
+            : 'pointer-events-none w-0 border-l-0 border-transparent opacity-0'
+        }`}
+      >
+        <div className="flex min-h-0 w-80 flex-1 flex-col overflow-hidden xl:w-96">
+          <div className="flex shrink-0 gap-1 border-b border-slate-800 p-2">
+            <button
+              type="button"
+              onClick={() => setInspectorTab('soul')}
+              className={`flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1.5 py-1.5 text-xs font-medium transition ${
+                inspectorTab === 'soul'
+                  ? 'bg-slate-800 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5 shrink-0" />
+              <span>SOUL.md</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setInspectorTab('memory_md')}
+              className={`flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1.5 py-1.5 text-xs font-medium transition ${
+                inspectorTab === 'memory_md'
+                  ? 'bg-slate-800 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <BookOpen className="h-3.5 w-3.5 shrink-0" />
+              <span>MEMORY.md</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setInspectorTab('sqlite_memory')}
+              className={`flex flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1.5 py-1.5 text-xs font-medium transition ${
+                inspectorTab === 'sqlite_memory'
+                  ? 'bg-slate-800 text-white'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Brain className="h-3.5 w-3.5 shrink-0" />
+              <span>Space DB ({memories.length})</span>
+            </button>
+          </div>
 
-        <div className="flex-1 overflow-y-auto p-4 text-xs">
+          <div className="min-h-0 flex-1 overflow-y-auto p-4 text-xs">
           {inspectorTab === 'soul' && (
             <div className="space-y-4">
               <pre className="whitespace-pre-wrap rounded-xl border border-slate-800 bg-slate-950/70 p-3 font-sans text-xs leading-relaxed text-slate-300">
@@ -327,6 +406,7 @@ export const BotWorkspacePanel: React.FC<BotWorkspacePanelProps> = ({
               )}
             </div>
           )}
+          </div>
         </div>
       </aside>
     </div>
